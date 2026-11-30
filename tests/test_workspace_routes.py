@@ -1,4 +1,9 @@
 import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 os.environ.setdefault("DATABASE_URL", "sqlite:////tmp/docwallet-workspace-test.db")
 os.environ.setdefault("UPLOAD_DIR", "/tmp/docwallet-workspace-uploads")
