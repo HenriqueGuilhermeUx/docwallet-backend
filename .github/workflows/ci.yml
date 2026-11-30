@@ -25,14 +25,15 @@ jobs:
           python-version: "3.11"
       - run: pip install -r requirements.txt
       - name: Syntax check
-        run: python -m py_compile app.py dw_nexoffice.py nexoffice_patch.py dw_signed_document.py
+        run: python -m py_compile app.py dw_nexoffice.py nexoffice_patch.py dw_signed_document.py dw_workspace.py docflow_patch.py
       - name: Apply runtime patches required by bridge
         run: |
           python sign_patch.py
           python intelligence_patch.py
+          python docflow_patch.py
           python nexoffice_patch.py
       - name: Compile patched runtime
-        run: python -m py_compile app.py dw_sign.py dw_intelligence.py dw_nexoffice.py dw_signed_document.py
+        run: python -m py_compile app.py dw_sign.py dw_intelligence.py dw_docflow.py dw_workspace.py dw_nexoffice.py dw_signed_document.py
       - name: Nexa ID federation smoke
         run: python tests/test_nexa_federation.py
       - name: Nexa attention privacy smoke
@@ -41,5 +42,7 @@ jobs:
         run: python tests/test_sign_public_privacy_patch.py
       - name: Signed PDF export smoke
         run: python tests/test_signed_document_pdf.py
+      - name: Workspace routes smoke
+        run: python tests/test_workspace_routes.py
       - name: NexOffice bridge smoke
         run: python tests/test_nexoffice_bridge.py
