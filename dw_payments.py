@@ -7,6 +7,7 @@ def install_payments(app, db, auth_required, fail, log):
     import urllib.request
     import urllib.error
     from flask import request, jsonify
+    from sqlalchemy import text
 
     class PaymentIntent(db.Model):
         __tablename__ = 'payment_intents'
@@ -24,7 +25,7 @@ def install_payments(app, db, auth_required, fail, log):
 
     with app.app_context():
         db.create_all()
-        db.session.execute(db.text("""
+        db.session.execute(text("""
             CREATE TABLE IF NOT EXISTS dw_subscriptions (
                 user_id VARCHAR(36) PRIMARY KEY,
                 plan VARCHAR(40) NOT NULL DEFAULT 'free',
@@ -76,7 +77,7 @@ def install_payments(app, db, auth_required, fail, log):
         if item.status != 'paid' or product not in ('pro', 'team'):
             return False
 
-        existing = db.session.execute(db.text("""
+        existing = db.session.execute(text("""
             SELECT plan, status, provider_ref, current_period_end
               FROM dw_subscriptions
              WHERE user_id = :u
@@ -94,7 +95,7 @@ def install_payments(app, db, auth_required, fail, log):
         end = start + dt.timedelta(days=30)
 
         if existing:
-            db.session.execute(db.text("""
+            db.session.execute(text("""
                 UPDATE dw_subscriptions
                    SET plan = :plan,
                        status = 'active',
@@ -114,7 +115,7 @@ def install_payments(app, db, auth_required, fail, log):
                 'u': item.user_id,
             })
         else:
-            db.session.execute(db.text("""
+            db.session.execute(text("""
                 INSERT INTO dw_subscriptions (
                     user_id, plan, status, provider, provider_ref,
                     current_period_start, current_period_end, created_at, updated_at
@@ -133,7 +134,7 @@ def install_payments(app, db, auth_required, fail, log):
             })
 
         db.session.execute(
-            db.text("UPDATE users SET plan = :plan WHERE id = :u"),
+            text("UPDATE users SET plan = :plan WHERE id = :u"),
             {'plan': product, 'u': item.user_id},
         )
         db.session.commit()
