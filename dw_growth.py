@@ -108,8 +108,22 @@ def install_growth(app, db, Document, auth_required, fail, log):
     def utcnow():
         return dt.datetime.utcnow()
 
+    def as_datetime(value):
+        if value is None or isinstance(value, dt.datetime):
+            return value
+        if isinstance(value, str):
+            clean = value.rstrip("Z")
+            try:
+                return dt.datetime.fromisoformat(clean)
+            except ValueError:
+                return None
+        return None
+
     def iso(value):
-        return value.isoformat() + "Z" if value else None
+        parsed = as_datetime(value)
+        if parsed:
+            return parsed.isoformat() + "Z"
+        return str(value) if value else None
 
     def normalize_phone(value):
         digits = re.sub(r"\D", "", str(value or ""))
@@ -166,7 +180,8 @@ def install_growth(app, db, Document, auth_required, fail, log):
         row = subscription_row(user_id)
         if not row or row["status"] != "active" or not row["current_period_end"]:
             return row
-        if row["current_period_end"] > utcnow():
+        period_end = as_datetime(row["current_period_end"])
+        if period_end and period_end > utcnow():
             return row
         now = utcnow()
         db.session.execute(text("""
@@ -508,7 +523,8 @@ def install_growth(app, db, Document, auth_required, fail, log):
                AND used_at IS NULL
              LIMIT 1
         """), {"hash": code_hash}).mappings().first()
-        if not row or row["expires_at"] < utcnow():
+        expires_at = as_datetime(row["expires_at"]) if row else None
+        if not row or not expires_at or expires_at < utcnow():
             return None
 
         taken = linked_user_for_phone(phone)
