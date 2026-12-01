@@ -90,8 +90,14 @@ def install_payments(app, db, auth_required, fail, log):
 
         now = dt.datetime.utcnow()
         start = now
-        if existing and existing['current_period_end'] and existing['current_period_end'] > now:
-            start = existing['current_period_end']
+        existing_end = existing['current_period_end'] if existing else None
+        if isinstance(existing_end, str):
+            try:
+                existing_end = dt.datetime.fromisoformat(existing_end.rstrip('Z'))
+            except ValueError:
+                existing_end = None
+        if existing_end and existing_end > now:
+            start = existing_end
         end = start + dt.timedelta(days=30)
 
         if existing:
