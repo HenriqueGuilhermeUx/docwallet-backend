@@ -16,6 +16,9 @@ os.environ.setdefault("WHATSAPP_APP_SECRET", "ci-whatsapp-secret")
 os.environ.setdefault("WHATSAPP_ACCESS_TOKEN", "ci-whatsapp-access")
 os.environ.setdefault("WHATSAPP_BUSINESS_DISPLAY_NUMBER", "+5511999990000")
 os.environ.setdefault("WHATSAPP_GRAPH_VERSION", "v26.0")
+os.environ.setdefault("GUPSHUP_WEBHOOK_TOKEN", "ci-gupshup-webhook")
+os.environ.setdefault("GUPSHUP_APP_NAME", "DocWallet")
+os.environ.setdefault("GUPSHUP_BUSINESS_DISPLAY_NUMBER", "+5511999991111")
 
 from app import app, db  # noqa: E402
 
@@ -47,6 +50,7 @@ for route in {
     "/api/inbox/whatsapp/link-code",
     "/api/inbox/whatsapp/events",
     "/api/inbox/whatsapp/webhook",
+    "/api/inbox/whatsapp/gupshup/webhook",
 }:
     assert route in routes, f"missing route: {route}"
 
@@ -119,6 +123,45 @@ assert linked.status_code == 200, linked.get_data(as_text=True)
 status = client.get("/api/inbox/whatsapp/status", headers=headers).get_json()
 assert status["whatsapp"]["phoneLinked"] is True
 assert status["whatsapp"]["phoneMasked"].endswith("4321")
+assert status["whatsapp"]["configured"] is True
+assert status["whatsapp"]["provider"] == "gupshup"
+assert status["whatsapp"]["businessDisplayNumber"] == "+5511999991111"
+
+gupshup_link = client.post("/api/inbox/whatsapp/link-code", headers=headers).get_json()
+assert gupshup_link["success"] is True
+
+gupshup_payload = {
+    "app": "DocWallet",
+    "timestamp": 1796160000000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "gupshup.CI-LINK-1",
+        "source": "5511987654999",
+        "type": "text",
+        "payload": {"text": "VINCULAR " + gupshup_link["code"]},
+        "sender": {
+            "phone": "5511987654999",
+            "name": "Growth CI",
+            "country_code": "55",
+            "dial_code": "11987654999",
+        },
+    },
+}
+gupshup_forbidden = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook",
+    json=gupshup_payload,
+)
+assert gupshup_forbidden.status_code == 403
+
+gupshup_linked = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=ci-gupshup-webhook",
+    json=gupshup_payload,
+)
+assert gupshup_linked.status_code == 200, gupshup_linked.get_data(as_text=True)
+
+status = client.get("/api/inbox/whatsapp/status", headers=headers).get_json()
+assert status["whatsapp"]["phoneMasked"].endswith("4999")
 
 events = client.get("/api/inbox/whatsapp/events", headers=headers).get_json()
 assert events["events"]

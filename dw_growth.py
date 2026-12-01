@@ -104,6 +104,9 @@ def install_growth(app, db, Document, auth_required, fail, log):
     whatsapp_app_secret = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
     whatsapp_display_number = os.environ.get("WHATSAPP_BUSINESS_DISPLAY_NUMBER", "").strip()
     whatsapp_graph_version = os.environ.get("WHATSAPP_GRAPH_VERSION", "v26.0").strip() or "v26.0"
+    gupshup_webhook_token = os.environ.get("GUPSHUP_WEBHOOK_TOKEN", "").strip()
+    gupshup_app_name = os.environ.get("GUPSHUP_APP_NAME", "DocWallet").strip() or "DocWallet"
+    gupshup_display_number = os.environ.get("GUPSHUP_BUSINESS_DISPLAY_NUMBER", "").strip()
 
     def utcnow():
         return dt.datetime.utcnow()
@@ -358,27 +361,32 @@ def install_growth(app, db, Document, auth_required, fail, log):
     @auth_required
     def whatsapp_status():
         row = ensure_profile(request.user.id)
-        configured = bool(
+        meta_configured = bool(
             whatsapp_access_token
             and whatsapp_verify_token
             and whatsapp_app_secret
             and whatsapp_display_number
         )
+        gupshup_configured = bool(gupshup_webhook_token and gupshup_display_number)
+        provider = "gupshup" if gupshup_configured else ("meta" if meta_configured else None)
+        business_display_number = gupshup_display_number or whatsapp_display_number
         return jsonify({
             "success": True,
             "whatsapp": {
-                "configured": configured,
-                "businessDisplayNumber": whatsapp_display_number or None,
+                "configured": bool(meta_configured or gupshup_configured),
+                "provider": provider,
+                "businessDisplayNumber": business_display_number or None,
                 "phoneLinked": bool(row["phone_e164"]),
                 "phoneMasked": mask_phone(row["phone_e164"]),
-                "graphVersion": whatsapp_graph_version,
+                "graphVersion": whatsapp_graph_version if meta_configured else None,
             },
         })
 
     @app.post("/api/inbox/whatsapp/link-code")
     @auth_required
     def create_whatsapp_link_code():
-        if not whatsapp_display_number:
+        business_display_number = gupshup_display_number or whatsapp_display_number
+        if not business_display_number:
             return fail("O número oficial do WhatsApp DocWallet ainda não está configurado.", 503)
 
         ensure_profile(request.user.id)
@@ -406,7 +414,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
             "success": True,
             "code": code,
             "expiresAt": iso(expires),
-            "businessDisplayNumber": whatsapp_display_number,
+            "businessDisplayNumber": business_display_number,
             "message": f"VINCULAR {code}",
             "instruction": "Envie esta mensagem pelo seu WhatsApp para o número oficial do DocWallet.",
         })
@@ -460,13 +468,13 @@ def install_growth(app, db, Document, auth_required, fail, log):
         ).hexdigest()
         return hmac.compare_digest(supplied[7:], expected)
 
-    def record_inbound(external_id, phone, user_id, message_type, status, document_id=None, metadata=None):
+    def record_inbound(external_id, phone, user_id, message_type, status, document_id=None, metadata=None, provider="meta_whatsapp"):
         existing = db.session.execute(text("""
             SELECT id, status, document_id
               FROM dw_inbound_events
-             WHERE provider = 'meta_whatsapp' AND external_id = :external
+             WHERE provider = :provider AND external_id = :external
              LIMIT 1
-        """), {"external": external_id}).mappings().first()
+        """), {"provider": provider, "external": external_id}).mappings().first()
         if existing:
             return existing, False
 
@@ -476,11 +484,12 @@ def install_growth(app, db, Document, auth_required, fail, log):
                 id, provider, external_id, phone_e164, user_id, message_type,
                 status, document_id, metadata_json, created_at
             ) VALUES (
-                :id, 'meta_whatsapp', :external, :phone, :u, :kind,
+                :id, :provider, :external, :phone, :u, :kind,
                 :status, :document_id, :metadata, :created
             )
         """), {
             "id": row_id,
+            "provider": provider,
             "external": external_id,
             "phone": phone,
             "u": user_id,
@@ -493,15 +502,16 @@ def install_growth(app, db, Document, auth_required, fail, log):
         db.session.commit()
         return {"id": row_id, "status": status, "document_id": document_id}, True
 
-    def update_inbound(external_id, status, document_id=None, metadata=None):
+    def update_inbound(external_id, status, document_id=None, metadata=None, provider="meta_whatsapp"):
         db.session.execute(text("""
             UPDATE dw_inbound_events
                SET status = :status,
                    document_id = COALESCE(:document_id, document_id),
                    metadata_json = CASE WHEN :metadata IS NULL THEN metadata_json ELSE :metadata END
-             WHERE provider = 'meta_whatsapp' AND external_id = :external
+             WHERE provider = :provider AND external_id = :external
         """), {
             "status": status,
+            "provider": provider,
             "document_id": document_id,
             "metadata": serialize_json(metadata) if metadata is not None else None,
             "external": external_id,
@@ -579,6 +589,24 @@ def install_growth(app, db, Document, auth_required, fail, log):
         if len(data) > max_upload_mb * 1024 * 1024:
             raise ValueError(f"Arquivo excede o limite de {max_upload_mb} MB.")
         return data, metadata
+
+    def gupshup_media_bytes(url):
+        from urllib.parse import urlparse
+
+        parsed = urlparse(str(url or ""))
+        if parsed.scheme != "https" or parsed.hostname != "filemanager.gupshup.io":
+            raise ValueError("URL de mídia Gupshup inválida.")
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers={"User-Agent": "DocWallet-Gupshup-Inbox/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=40) as response:
+            data = response.read(max_upload_mb * 1024 * 1024 + 1)
+            content_type = response.headers.get("Content-Type", "")
+        if len(data) > max_upload_mb * 1024 * 1024:
+            raise ValueError(f"Arquivo excede o limite de {max_upload_mb} MB.")
+        return data, content_type
 
     def extension_for(filename, mime_type):
         filename = secure_filename(filename or "")
@@ -658,6 +686,153 @@ def install_growth(app, db, Document, auth_required, fail, log):
             "analysisStatus": analysis_status,
             "mediaId": media_id,
         }
+
+    def import_gupshup_media_message(message, user_id):
+        message_type = str(message.get("type") or "").lower()
+        media = message.get("payload") or {}
+        media_url = media.get("url")
+        if not media_url:
+            raise ValueError("Mensagem Gupshup sem URL de mídia.")
+
+        data, response_content_type = gupshup_media_bytes(media_url)
+        mime_type = media.get("content-type") or media.get("content_type") or response_content_type or "application/octet-stream"
+        original_name = media.get("name") or media.get("filename") or f"whatsapp-{message.get('id')}"
+        ext = extension_for(original_name, mime_type)
+        if not ext:
+            raise ValueError("Formato recebido pelo WhatsApp não é suportado.")
+
+        if "." not in original_name:
+            original_name = original_name + "." + ext
+        safe_original = secure_filename(original_name)[:255] or f"whatsapp.{ext}"
+        stored_filename = f"{uuid.uuid4().hex}.{ext}"
+        user_dir = upload_dir / user_id
+        user_dir.mkdir(parents=True, exist_ok=True)
+        file_path = user_dir / stored_filename
+        file_path.write_bytes(data)
+
+        file_hash = hashlib.sha256(data).hexdigest()
+        document = Document(
+            user_id=user_id,
+            name=safe_original,
+            original_filename=safe_original,
+            stored_filename=stored_filename,
+            file_path=str(file_path),
+            file_type=mime_type,
+            file_size=len(data),
+            file_hash=file_hash,
+            doc_type="other",
+            category="other",
+        )
+        db.session.add(document)
+        db.session.commit()
+        log("document.whatsapp_import", user_id, "document", document.id, {
+            "provider": "gupshup",
+            "message_id": message.get("id"),
+            "file_hash": file_hash,
+            "mime_type": mime_type,
+        })
+
+        analysis_status = "queued"
+        analyzer = app.extensions.get("docwallet_analyze_document")
+        if analyzer:
+            try:
+                analyzer(document, user_id)
+                analysis_status = "analyzed"
+            except Exception as exc:
+                db.session.rollback()
+                analysis_status = "needs_analysis"
+                log("document.whatsapp_analysis_failed", user_id, "document", document.id, {
+                    "provider": "gupshup",
+                    "error": str(exc)[:300],
+                })
+
+        return document, {
+            "filename": safe_original,
+            "mimeType": mime_type,
+            "size": len(data),
+            "analysisStatus": analysis_status,
+            "mediaUrlExpiry": media.get("urlExpiry"),
+            "source": "gupshup",
+        }
+
+    @app.post("/api/inbox/whatsapp/gupshup/webhook")
+    def receive_gupshup_whatsapp_webhook():
+        supplied = request.args.get("token", "")
+        if not gupshup_webhook_token or not hmac.compare_digest(supplied, gupshup_webhook_token):
+            return "", 403
+
+        payload = request.get_json(silent=True) or {}
+        if str(payload.get("app") or "") != gupshup_app_name:
+            return "", 200
+        if int(payload.get("version") or 0) != 2 or payload.get("type") != "message":
+            return "", 200
+
+        message = payload.get("payload") or {}
+        external_id = str(message.get("id") or "").strip()
+        phone = normalize_phone(message.get("source") or (message.get("sender") or {}).get("phone"))
+        message_type = str(message.get("type") or "unknown").strip().lower()
+        if not external_id or not phone:
+            return "", 200
+
+        existing = db.session.execute(text("""
+            SELECT id FROM dw_inbound_events
+             WHERE provider = 'gupshup' AND external_id = :external
+             LIMIT 1
+        """), {"external": external_id}).first()
+        if existing:
+            return "", 200
+
+        if message_type == "text":
+            text_body = str((message.get("payload") or {}).get("text") or "").strip()
+            match = re.fullmatch(r"(?i)\s*VINCULAR\s+([A-Z0-9]{6,12})\s*", text_body)
+            linked_user = consume_link_code(phone, match.group(1)) if match else None
+            record_inbound(
+                external_id,
+                phone,
+                linked_user or linked_user_for_phone(phone),
+                "text",
+                "linked" if linked_user else "ignored_text",
+                metadata={"command": "link" if match else "other"},
+                provider="gupshup",
+            )
+            return "", 200
+
+        normalized_type = "document" if message_type == "file" else message_type
+        if normalized_type not in {"document", "image"}:
+            record_inbound(
+                external_id,
+                phone,
+                linked_user_for_phone(phone),
+                normalized_type,
+                "unsupported",
+                provider="gupshup",
+            )
+            return "", 200
+
+        user_id = linked_user_for_phone(phone)
+        if not user_id:
+            record_inbound(
+                external_id,
+                phone,
+                None,
+                normalized_type,
+                "unlinked_phone",
+                provider="gupshup",
+            )
+            return "", 200
+
+        record_inbound(external_id, phone, user_id, normalized_type, "processing", provider="gupshup")
+        try:
+            document, metadata = import_gupshup_media_message(message, user_id)
+            update_inbound(external_id, "imported", document.id, metadata, provider="gupshup")
+        except Exception as exc:
+            update_inbound(external_id, "failed", metadata={"error": str(exc)[:500]}, provider="gupshup")
+            log("whatsapp.import_failed", user_id, "inbound_event", external_id, {
+                "provider": "gupshup",
+                "error": str(exc)[:300],
+            })
+
+        return "", 200
 
     def iter_messages(payload):
         for entry in payload.get("entry") or []:
