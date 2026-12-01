@@ -27,6 +27,14 @@ _dw_install_workspace(app, db, Document, require_auth, error_response, audit)
 # END_DW_WORKSPACE_INSTALL
 """
 
+growth_snippet = """
+
+# BEGIN_DW_GROWTH_INSTALL
+from dw_growth import install_growth as _dw_install_growth
+_dw_install_growth(app, db, Document, require_auth, error_response, audit)
+# END_DW_GROWTH_INSTALL
+"""
+
 if 'BEGIN_DW_DOCFLOW_INSTALL' not in text:
     if 'BEGIN_DW_INTELLIGENCE_INSTALL' in text:
         text = text.replace('# END_DW_INTELLIGENCE_INSTALL\n', '# END_DW_INTELLIGENCE_INSTALL\n' + snippet + '\n')
@@ -46,6 +54,14 @@ if 'BEGIN_DW_WORKSPACE_INSTALL' not in text:
         text = text.replace('# END_DW_DOCFLOW_INSTALL', '# END_DW_DOCFLOW_INSTALL' + workspace_snippet)
     else:
         text = text.replace('\n\nif __name__ == "__main__":', workspace_snippet + '\n\nif __name__ == "__main__":')
+
+if 'BEGIN_DW_GROWTH_INSTALL' not in text:
+    if '# END_DW_WORKSPACE_INSTALL' in text:
+        text = text.replace('# END_DW_WORKSPACE_INSTALL', '# END_DW_WORKSPACE_INSTALL' + growth_snippet)
+    elif '# END_DW_DOCFLOW_SIGN_BRIDGE_INSTALL' in text:
+        text = text.replace('# END_DW_DOCFLOW_SIGN_BRIDGE_INSTALL', '# END_DW_DOCFLOW_SIGN_BRIDGE_INSTALL' + growth_snippet)
+    else:
+        text = text.replace('\n\nif __name__ == "__main__":', growth_snippet + '\n\nif __name__ == "__main__":')
 
 path.write_text(text, encoding='utf-8')
 print('DocFlow patch applied.')

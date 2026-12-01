@@ -536,6 +536,25 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
         except Exception:
             return 0
 
+    def analyze_for_user(document, user_id):
+        """Run the same Intelligence pipeline for trusted internal channels."""
+        if not ENABLED:
+            raise RuntimeError("DocWallet Intelligence não está habilitado.")
+        update_doc_state(document.id, user_id, "processing", "processing")
+        raw = read_text(document)
+        result = provider().extract(document, raw)
+        row = store(document, user_id, result)
+        update_doc_state(document.id, user_id, "ready" if row.status == "ready" else "needs_review", row.status)
+        db.session.commit()
+        log("document.analyzed", user_id, "document", document.id, {
+            "document_type": row.document_type,
+            "confidence": row.confidence,
+            "source": "internal_channel",
+        })
+        return row
+
+    app.extensions["docwallet_analyze_document"] = analyze_for_user
+
     @app.post("/api/documents/<document_id>/analyze")
     @auth_required
     def analyze_document(document_id):
