@@ -24,20 +24,125 @@ def install_payments(app, db, auth_required, fail, log):
 
     with app.app_context():
         db.create_all()
+        db.session.execute(db.text("""
+            CREATE TABLE IF NOT EXISTS dw_subscriptions (
+                user_id VARCHAR(36) PRIMARY KEY,
+                plan VARCHAR(40) NOT NULL DEFAULT 'free',
+                status VARCHAR(40) NOT NULL DEFAULT 'inactive',
+                provider VARCHAR(40),
+                provider_ref VARCHAR(180),
+                current_period_start TIMESTAMP,
+                current_period_end TIMESTAMP,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL
+            )
+        """))
+        db.session.commit()
+
+    def normalize_product(product_type):
+        value = (product_type or '').strip().lower()
+        aliases = {
+            'document_validation': 'document',
+            'contract_validation': 'contract',
+            'pro_monthly': 'pro',
+            'team_monthly': 'team',
+        }
+        return aliases.get(value, value)
 
     def price_for(product_type):
+        product_type = normalize_product(product_type)
         if product_type == 'contract':
             return 790
         if product_type == 'pro':
-            return 2990
-        return 390
+            return 4990
+        if product_type == 'team':
+            return 9990
+        if product_type == 'document':
+            return 390
+        raise ValueError('Produto de pagamento inválido.')
 
     def product_label(product_type):
+        product_type = normalize_product(product_type)
         if product_type == 'contract':
             return 'Contrato DocWallet com assinatura e hash'
         if product_type == 'pro':
-            return 'Plano Pro DocWallet'
+            return 'Plano Pro DocWallet - 30 dias'
+        if product_type == 'team':
+            return 'Plano Equipe DocWallet - 30 dias'
         return 'Validacao de documento DocWallet'
+
+    def activate_plan_if_paid(item):
+        product = normalize_product(item.product_type)
+        if item.status != 'paid' or product not in ('pro', 'team'):
+            return False
+
+        existing = db.session.execute(db.text("""
+            SELECT plan, status, provider_ref, current_period_end
+              FROM dw_subscriptions
+             WHERE user_id = :u
+             LIMIT 1
+        """), {'u': item.user_id}).mappings().first()
+
+        activation_ref = item.id
+        if existing and existing['provider_ref'] == activation_ref and existing['status'] == 'active':
+            return False
+
+        now = dt.datetime.utcnow()
+        start = now
+        if existing and existing['current_period_end'] and existing['current_period_end'] > now:
+            start = existing['current_period_end']
+        end = start + dt.timedelta(days=30)
+
+        if existing:
+            db.session.execute(db.text("""
+                UPDATE dw_subscriptions
+                   SET plan = :plan,
+                       status = 'active',
+                       provider = :provider,
+                       provider_ref = :provider_ref,
+                       current_period_start = :period_start,
+                       current_period_end = :period_end,
+                       updated_at = :now
+                 WHERE user_id = :u
+            """), {
+                'plan': product,
+                'provider': item.provider or 'woovi',
+                'provider_ref': activation_ref,
+                'period_start': start,
+                'period_end': end,
+                'now': now,
+                'u': item.user_id,
+            })
+        else:
+            db.session.execute(db.text("""
+                INSERT INTO dw_subscriptions (
+                    user_id, plan, status, provider, provider_ref,
+                    current_period_start, current_period_end, created_at, updated_at
+                ) VALUES (
+                    :u, :plan, 'active', :provider, :provider_ref,
+                    :period_start, :period_end, :now, :now
+                )
+            """), {
+                'u': item.user_id,
+                'plan': product,
+                'provider': item.provider or 'woovi',
+                'provider_ref': activation_ref,
+                'period_start': start,
+                'period_end': end,
+                'now': now,
+            })
+
+        db.session.execute(
+            db.text("UPDATE users SET plan = :plan WHERE id = :u"),
+            {'plan': product, 'u': item.user_id},
+        )
+        db.session.commit()
+        log('subscription.activated', item.user_id, 'subscription', item.user_id, {
+            'plan': product,
+            'payment_id': item.id,
+            'period_end': end.isoformat() + 'Z',
+        })
+        return True
 
     def woovi_charge_url():
         direct_url = os.environ.get('WOOVI_CHARGE_URL', '').strip()
@@ -131,18 +236,22 @@ def install_payments(app, db, auth_required, fail, log):
     def payment_products():
         return jsonify({'success': True, 'products': {
             'document_storage': {'amount_cents': 0, 'label': 'Guardar e compartilhar documentos'},
-            'document_validation': {'amount_cents': 390, 'label': 'Validar documento em blockchain'},
-            'contract_validation': {'amount_cents': 790, 'label': 'Gerar contrato e validar hash'},
-            'pro_monthly': {'amount_cents': 2990, 'label': 'Plano Pro mensal'},
+            'pro_monthly': {'amount_cents': 4990, 'label': 'Plano Pro - 30 dias'},
+            'team_monthly': {'amount_cents': 9990, 'label': 'Plano Equipe - 30 dias'},
+            'document_validation': {'amount_cents': 390, 'label': 'Validacao avancada de documento'},
+            'contract_validation': {'amount_cents': 790, 'label': 'Validacao avancada de contrato'},
         }})
 
     @app.post('/api/payments/intent')
     @auth_required
     def create_payment_intent():
         body = request.get_json(silent=True) or {}
-        product_type = body.get('product_type') or 'document'
+        product_type = normalize_product(body.get('product_type') or 'document')
         method = body.get('method') or 'wallet'
-        amount = price_for(product_type)
+        try:
+            amount = price_for(product_type)
+        except ValueError as exc:
+            return fail(str(exc), 400)
         item = PaymentIntent(user_id=request.user.id, product_type=product_type, method=method, amount_cents=amount, provider='docwallet')
         db.session.add(item)
         db.session.commit()
@@ -153,8 +262,11 @@ def install_payments(app, db, auth_required, fail, log):
     @auth_required
     def create_woovi_payment():
         body = request.get_json(silent=True) or {}
-        product_type = body.get('product_type') or 'document'
-        amount = price_for(product_type)
+        product_type = normalize_product(body.get('product_type') or 'document')
+        try:
+            amount = price_for(product_type)
+        except ValueError as exc:
+            return fail(str(exc), 400)
         if not os.environ.get('WOOVI_APP_ID', '').strip():
             item = PaymentIntent(user_id=request.user.id, product_type=product_type, method='pix', amount_cents=amount, provider='woovi', status='config_required')
             db.session.add(item)
@@ -218,6 +330,7 @@ def install_payments(app, db, auth_required, fail, log):
         if item.provider == 'woovi' and item.provider_ref:
             try:
                 item = refresh_woovi_status(item)
+                activate_plan_if_paid(item)
             except urllib.error.HTTPError as exc:
                 body_text = exc.read().decode('utf-8') if exc.fp else ''
                 return fail('Erro ao consultar pagamento Woovi: ' + body_text[:200], 400)
@@ -239,8 +352,22 @@ def install_payments(app, db, auth_required, fail, log):
         if not item:
             return jsonify({'success': True, 'ignored': True})
 
-        item.status = normalize_provider_status(charge.get('status') or pix.get('status'))
+        # Do not activate a plan from the webhook body alone. Re-read the
+        # canonical charge at Woovi before trusting a paid status.
         item.payload = body
         db.session.commit()
-        log('payment.woovi.webhook', item.user_id, 'payment', item.id, {'status': item.status})
-        return jsonify({'success': True})
+        verified = False
+        try:
+            item = refresh_woovi_status(item)
+            activate_plan_if_paid(item)
+            verified = True
+        except Exception as exc:
+            log('payment.woovi.webhook_verify_failed', item.user_id, 'payment', item.id, {
+                'error': str(exc)[:300],
+            })
+
+        log('payment.woovi.webhook', item.user_id, 'payment', item.id, {
+            'status': item.status,
+            'provider_verified': verified,
+        })
+        return jsonify({'success': True, 'providerVerified': verified})
