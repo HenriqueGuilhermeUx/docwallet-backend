@@ -1,0 +1,813 @@
+def install_expenses(app, db, Document, auth_required, fail, log):
+    """WhatsApp expense capture layered on top of the existing Inbox/Intelligence flow.
+
+    Privacy invariant: a receipt remains personal unless the user explicitly enters
+    expense mode (or labels the media as an expense) and selects a workspace.
+    """
+
+    import datetime as dt
+    import json
+    import os
+    import re
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    import uuid
+
+    from flask import jsonify, request
+    from sqlalchemy import text
+
+    FLOW_TTL_MINUTES = 30
+
+    def now():
+        return dt.datetime.utcnow()
+
+    def iso(value):
+        if not value:
+            return None
+        if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+            return value.isoformat()
+        try:
+            return value.isoformat() + "Z"
+        except Exception:
+            return str(value)
+
+    def clean(value, limit=255):
+        return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+    def normalize_phone(value):
+        digits = re.sub(r"\D+", "", str(value or ""))
+        if not digits:
+            return ""
+        if len(digits) in (10, 11):
+            digits = "55" + digits
+        return digits
+
+    def parse_date(value):
+        value = str(value or "")
+        for fmt, pattern in [
+            ("%d/%m/%Y", r"\b\d{2}/\d{2}/\d{4}\b"),
+            ("%d-%m-%Y", r"\b\d{2}-\d{2}-\d{4}\b"),
+            ("%Y-%m-%d", r"\b\d{4}-\d{2}-\d{2}\b"),
+        ]:
+            found = re.search(pattern, value)
+            if found:
+                try:
+                    return dt.datetime.strptime(found.group(0), fmt).date()
+                except Exception:
+                    pass
+        return None
+
+    def amount_to_cents(value):
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        raw = re.sub(r"[^0-9,.-]", "", raw)
+        if not raw:
+            return None
+        if "," in raw:
+            raw = raw.replace(".", "").replace(",", ".")
+        try:
+            parsed = float(raw)
+            if parsed <= 0 or parsed > 100000000:
+                return None
+            return int(round(parsed * 100))
+        except Exception:
+            return None
+
+    def amount_from_text(value):
+        value = str(value or "")
+        match = re.search(
+            r"(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+[.,]\d{2})(?!\d)",
+            value,
+            flags=re.I,
+        )
+        return amount_to_cents(match.group(1)) if match else None
+
+    def caption_fields(caption):
+        caption = clean(caption, 1200)
+        lower = caption.lower()
+        out = {
+            "amount_cents": amount_from_text(caption),
+            "expense_date": parse_date(caption),
+            "trip_label": None,
+            "cost_center": None,
+            "purpose": None,
+            "merchant": None,
+        }
+        for label, key in [
+            ("viagem", "trip_label"),
+            ("projeto", "trip_label"),
+            ("missão", "trip_label"),
+            ("missao", "trip_label"),
+            ("cc", "cost_center"),
+            ("centro", "cost_center"),
+            ("motivo", "purpose"),
+        ]:
+            match = re.search(
+                rf"(?:^|[|•;])\s*{label}\s*[:=-]?\s*([^|•;]+)",
+                caption,
+                flags=re.I,
+            )
+            if match:
+                out[key] = clean(match.group(1), 180)
+
+        merchant_candidate = re.sub(
+            r"(?i)\b(despesa|gasto|reembolso|comprovante|viagem|projeto|miss[aã]o|motivo|cc|centro)\b",
+            " ",
+            caption,
+        )
+        merchant_candidate = re.sub(
+            r"(?:R\$\s*)?\d{1,3}(?:\.\d{3})*,\d{2}|(?:R\$\s*)?\d+[.,]\d{2}",
+            " ",
+            merchant_candidate,
+        )
+        merchant_candidate = re.sub(r"\b\d{2}[/-]\d{2}[/-]\d{4}\b", " ", merchant_candidate)
+        merchant_candidate = clean(merchant_candidate, 120)
+        if merchant_candidate and len(merchant_candidate) <= 80:
+            out["merchant"] = merchant_candidate.strip(" -|•;:,")
+        return out
+
+    def category_for(text_value):
+        value = str(text_value or "").lower()
+        mapping = [
+            ("alimentacao", ["restaurante", "almoço", "almoco", "jantar", "lanche", "ifood", "food", "café", "cafe"]),
+            ("transporte", ["uber", "99", "taxi", "táxi", "combust", "gasolina", "etanol", "pedágio", "pedagio", "estacion"]),
+            ("hospedagem", ["hotel", "pousada", "hosped", "booking", "airbnb"]),
+            ("passagem", ["passagem", "voo", "flight", "latam", "gol ", "azul ", "rodovi"]),
+            ("material", ["material", "papelaria", "suprimento", "ferramenta"]),
+            ("servico", ["serviço", "servico", "frete", "manutenção", "manutencao"]),
+        ]
+        for category, terms in mapping:
+            if any(term in value for term in terms):
+                return category
+        return "outros"
+
+    def active_workspaces(user_id):
+        return db.session.execute(text("""
+            SELECT w.id, w.name, m.role
+              FROM dw_workspace_members m
+              JOIN dw_workspaces w ON w.id = m.workspace_id
+             WHERE m.user_id = :u AND m.status = 'active'
+             ORDER BY w.name ASC
+        """), {"u": user_id}).mappings().all()
+
+    def workspace_role(workspace_id, user_id):
+        row = db.session.execute(text("""
+            SELECT role
+              FROM dw_workspace_members
+             WHERE workspace_id = :w AND user_id = :u AND status = 'active'
+             LIMIT 1
+        """), {"w": workspace_id, "u": user_id}).mappings().first()
+        return row["role"] if row else None
+
+    def flow_row(user_id, phone):
+        return db.session.execute(text("""
+            SELECT id, user_id, phone_e164, intent, state, workspace_id,
+                   metadata_json, expires_at, created_at, updated_at
+              FROM dw_whatsapp_flows
+             WHERE user_id = :u
+               AND phone_e164 = :phone
+               AND expires_at > :now
+             ORDER BY updated_at DESC
+             LIMIT 1
+        """), {"u": user_id, "phone": phone, "now": now()}).mappings().first()
+
+    def set_flow(user_id, phone, state, workspace_id=None, metadata=None):
+        current = flow_row(user_id, phone)
+        expires = now() + dt.timedelta(minutes=FLOW_TTL_MINUTES)
+        payload = json.dumps(metadata or {}, ensure_ascii=False)
+        if current:
+            db.session.execute(text("""
+                UPDATE dw_whatsapp_flows
+                   SET intent = 'expense',
+                       state = :state,
+                       workspace_id = :workspace,
+                       metadata_json = :metadata,
+                       expires_at = :expires,
+                       updated_at = :updated
+                 WHERE id = :id
+            """), {
+                "state": state,
+                "workspace": workspace_id,
+                "metadata": payload,
+                "expires": expires,
+                "updated": now(),
+                "id": current["id"],
+            })
+        else:
+            db.session.execute(text("""
+                INSERT INTO dw_whatsapp_flows (
+                    id, user_id, phone_e164, intent, state, workspace_id,
+                    metadata_json, expires_at, created_at, updated_at
+                ) VALUES (
+                    :id, :u, :phone, 'expense', :state, :workspace,
+                    :metadata, :expires, :created, :updated
+                )
+            """), {
+                "id": str(uuid.uuid4()),
+                "u": user_id,
+                "phone": phone,
+                "state": state,
+                "workspace": workspace_id,
+                "metadata": payload,
+                "expires": expires,
+                "created": now(),
+                "updated": now(),
+            })
+        db.session.commit()
+
+    def clear_flow(user_id, phone):
+        db.session.execute(text("""
+            DELETE FROM dw_whatsapp_flows
+             WHERE user_id = :u AND phone_e164 = :phone
+        """), {"u": user_id, "phone": phone})
+        db.session.commit()
+
+    def gupshup_send_text(phone, body):
+        api_key = (os.environ.get("GUPSHUP_API_KEY") or "").strip()
+        source = normalize_phone(os.environ.get("GUPSHUP_BUSINESS_DISPLAY_NUMBER") or "")
+        app_name = (os.environ.get("GUPSHUP_APP_NAME") or "DocWallet").strip() or "DocWallet"
+        destination = normalize_phone(phone)
+        if not api_key or not source or not destination:
+            return False
+        fields = {
+            "channel": "whatsapp",
+            "source": source,
+            "destination": destination,
+            "src.name": app_name,
+            "message": json.dumps({"type": "text", "text": body, "previewUrl": False}, ensure_ascii=False, separators=(",", ":")),
+        }
+        req = urllib.request.Request(
+            "https://api.gupshup.io/wa/api/v1/msg",
+            data=urllib.parse.urlencode(fields).encode("utf-8"),
+            method="POST",
+            headers={
+                "apikey": api_key,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": "DocWallet-Expenses/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                response.read()
+            return True
+        except Exception as exc:
+            try:
+                log("expense.whatsapp_reply_failed", None, "whatsapp", destination, {"error": str(exc)[:240]})
+            except Exception:
+                pass
+            return False
+
+    def expense_payload(row):
+        return {
+            "id": row["id"],
+            "workspaceId": row["workspace_id"],
+            "userId": row["user_id"],
+            "documentId": row["document_id"],
+            "source": row["source"],
+            "status": row["status"],
+            "expenseDate": iso(row["expense_date"]),
+            "amountCents": row["amount_cents"],
+            "currency": row["currency"],
+            "merchant": row["merchant"],
+            "category": row["category"],
+            "tripLabel": row["trip_label"],
+            "costCenter": row["cost_center"],
+            "purpose": row["purpose"],
+            "caption": row["caption"],
+            "createdAt": iso(row["created_at"]),
+            "updatedAt": iso(row["updated_at"]),
+            "documentName": row.get("document_name"),
+            "workspaceName": row.get("workspace_name"),
+            "employeeName": row.get("employee_name"),
+            "employeeEmail": row.get("employee_email"),
+        }
+
+    def current_intelligence(document_id, user_id):
+        return db.session.execute(text("""
+            SELECT document_type, issuer, issue_date, summary, confidence, normalized_data
+              FROM document_intelligence
+             WHERE document_id = :d AND user_id = :u AND is_current = TRUE
+             ORDER BY created_at DESC
+             LIMIT 1
+        """), {"d": document_id, "u": user_id}).mappings().first()
+
+    def intelligence_amount(document_id, user_id):
+        return db.session.execute(text("""
+            SELECT value, currency, kind, label
+              FROM document_amount
+             WHERE document_id = :d AND user_id = :u
+             ORDER BY
+               CASE kind WHEN 'total_value' THEN 0 WHEN 'amount' THEN 1 ELSE 2 END,
+               created_at DESC
+             LIMIT 1
+        """), {"d": document_id, "u": user_id}).mappings().first()
+
+    def create_expense(document, user_id, workspace_id, caption, source):
+        existing = db.session.execute(text("""
+            SELECT id FROM dw_expense_submissions
+             WHERE document_id = :d
+             LIMIT 1
+        """), {"d": document.id}).first()
+        if existing:
+            row = db.session.execute(text("""
+                SELECT e.*, d.name AS document_name, w.name AS workspace_name,
+                       u.name AS employee_name, u.email AS employee_email
+                  FROM dw_expense_submissions e
+                  JOIN documents d ON d.id = e.document_id
+                  LEFT JOIN dw_workspaces w ON w.id = e.workspace_id
+                  LEFT JOIN users u ON u.id = e.user_id
+                 WHERE e.id = :id
+            """), {"id": existing[0]}).mappings().first()
+            return row
+
+        intel = current_intelligence(document.id, user_id)
+        intel_amount = intelligence_amount(document.id, user_id)
+        caption_data = caption_fields(caption)
+
+        amount_cents = amount_to_cents(intel_amount["value"]) if intel_amount else None
+        if not amount_cents:
+            amount_cents = caption_data["amount_cents"]
+
+        expense_date = intel["issue_date"] if intel and intel["issue_date"] else caption_data["expense_date"]
+        merchant = clean(intel["issuer"], 180) if intel and intel["issuer"] else caption_data["merchant"]
+        intel_summary = intel["summary"] if intel else ""
+        category = category_for(" ".join(filter(None, [merchant, caption, intel_summary])))
+        currency = clean(intel_amount["currency"], 16) if intel_amount and intel_amount["currency"] else "BRL"
+        document_type = str(intel["document_type"] if intel else "").upper()
+        supported_type = document_type in {"RECEIPT", "INVOICE"} or any(
+            token in str(caption or "").lower()
+            for token in ["despesa", "gasto", "reembolso", "comprovante"]
+        )
+        status = "submitted" if amount_cents else "needs_review"
+        if not supported_type and not caption:
+            status = "needs_review"
+
+        row_id = str(uuid.uuid4())
+        created = now()
+        db.session.execute(text("""
+            INSERT INTO dw_expense_submissions (
+                id, workspace_id, user_id, document_id, source, status,
+                expense_date, amount_cents, currency, merchant, category,
+                trip_label, cost_center, purpose, caption, created_at, updated_at
+            ) VALUES (
+                :id, :workspace, :u, :document, :source, :status,
+                :expense_date, :amount_cents, :currency, :merchant, :category,
+                :trip_label, :cost_center, :purpose, :caption, :created, :updated
+            )
+        """), {
+            "id": row_id,
+            "workspace": workspace_id,
+            "u": user_id,
+            "document": document.id,
+            "source": source,
+            "status": status,
+            "expense_date": expense_date,
+            "amount_cents": amount_cents,
+            "currency": currency,
+            "merchant": merchant,
+            "category": category,
+            "trip_label": caption_data["trip_label"],
+            "cost_center": caption_data["cost_center"],
+            "purpose": caption_data["purpose"],
+            "caption": clean(caption, 1200) or None,
+            "created": created,
+            "updated": created,
+        })
+
+        user = db.session.execute(text("SELECT name, email FROM users WHERE id = :u LIMIT 1"), {"u": user_id}).mappings().first()
+        existing_link = db.session.execute(text("""
+            SELECT document_id FROM dw_workspace_documents
+             WHERE workspace_id = :w AND document_id = :d
+             LIMIT 1
+        """), {"w": workspace_id, "d": document.id}).first()
+        if not existing_link:
+            metadata = json.dumps({
+                "source": "whatsapp_expense",
+                "expenseId": row_id,
+                "explicitUserAction": True,
+            }, ensure_ascii=False)
+            db.session.execute(text("""
+                INSERT INTO dw_workspace_documents (
+                    workspace_id, document_id, uploader_user_id, person_name, person_ref,
+                    client_name, project_id, mission_label, context_confidence,
+                    context_status, metadata_json, created_at, updated_at
+                ) VALUES (
+                    :w, :d, :u, :person_name, :person_ref,
+                    NULL, NULL, :mission, '1.0',
+                    'confirmed', :metadata, :created, :updated
+                )
+            """), {
+                "w": workspace_id,
+                "d": document.id,
+                "u": user_id,
+                "person_name": clean(user["name"], 255) if user else None,
+                "person_ref": clean(user["email"], 160) if user else None,
+                "mission": caption_data["trip_label"],
+                "metadata": metadata,
+                "created": created,
+                "updated": created,
+            })
+
+        db.session.commit()
+        try:
+            log("expense.whatsapp_submitted", user_id, "expense", row_id, {
+                "workspace_id": workspace_id,
+                "document_id": document.id,
+                "status": status,
+                "amount_present": bool(amount_cents),
+                "source": source,
+            })
+        except Exception:
+            pass
+
+        return db.session.execute(text("""
+            SELECT e.*, d.name AS document_name, w.name AS workspace_name,
+                   u.name AS employee_name, u.email AS employee_email
+              FROM dw_expense_submissions e
+              JOIN documents d ON d.id = e.document_id
+              LEFT JOIN dw_workspaces w ON w.id = e.workspace_id
+              LEFT JOIN users u ON u.id = e.user_id
+             WHERE e.id = :id
+        """), {"id": row_id}).mappings().first()
+
+    def begin_expense_flow(user_id, phone):
+        workspaces = active_workspaces(user_id)
+        if not workspaces:
+            gupshup_send_text(
+                phone,
+                "Para enviar despesas para uma empresa, sua conta precisa participar de um workspace DocWallet. Peça ao gestor para adicionar seu e-mail em Equipe.",
+            )
+            return True
+
+        if len(workspaces) == 1:
+            workspace = workspaces[0]
+            set_flow(user_id, phone, "capture", workspace["id"], {"workspaceName": workspace["name"]})
+            gupshup_send_text(
+                phone,
+                f"Modo despesa ativado para {workspace['name']}. Envie foto ou PDF dos comprovantes. "
+                "Pode mandar vários em sequência. Na legenda, se quiser, escreva algo como: "
+                "Uber 38,90 | viagem SP | motivo visita cliente. Quando terminar, envie SAIR.",
+            )
+            return True
+
+        options = [{"id": row["id"], "name": row["name"]} for row in workspaces[:9]]
+        set_flow(user_id, phone, "awaiting_workspace", None, {"options": options})
+        lines = ["Para qual empresa você quer enviar as despesas?"]
+        for index, item in enumerate(options, start=1):
+            lines.append(f"{index}. {item['name']}")
+        lines.append("Responda apenas com o número.")
+        gupshup_send_text(phone, "\n".join(lines))
+        return True
+
+    def recent_expenses_text(user_id):
+        rows = db.session.execute(text("""
+            SELECT e.amount_cents, e.currency, e.merchant, e.status, e.created_at,
+                   w.name AS workspace_name
+              FROM dw_expense_submissions e
+              LEFT JOIN dw_workspaces w ON w.id = e.workspace_id
+             WHERE e.user_id = :u
+             ORDER BY e.created_at DESC
+             LIMIT 5
+        """), {"u": user_id}).mappings().all()
+        if not rows:
+            return "Você ainda não enviou despesas pelo DocWallet."
+        lines = ["Suas despesas recentes:"]
+        for row in rows:
+            amount = (
+                f"R$ {row['amount_cents'] / 100:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                if row["amount_cents"] is not None
+                else "valor a revisar"
+            )
+            lines.append(
+                f"• {amount} • {row['merchant'] or 'estabelecimento a revisar'} • "
+                f"{row['workspace_name'] or 'sem empresa'} • {row['status']}"
+            )
+        return "\n".join(lines)
+
+    def handle_whatsapp_text(user_id, phone, body, provider="gupshup"):
+        if not user_id:
+            return False
+        normalized = clean(body, 500)
+        upper = normalized.upper()
+
+        if upper in {"SAIR", "FIM", "CANCELAR"}:
+            current = flow_row(user_id, phone)
+            if current:
+                clear_flow(user_id, phone)
+                if provider == "gupshup":
+                    gupshup_send_text(phone, "Modo despesa encerrado. Seus comprovantes já enviados continuam salvos.")
+                return True
+            return False
+
+        if upper in {"DESPESA", "GASTO", "REEMBOLSO", "COMPROVANTE"}:
+            return begin_expense_flow(user_id, phone)
+
+        if upper in {"DESPESAS", "MEUS GASTOS", "MEUS REEMBOLSOS"}:
+            if provider == "gupshup":
+                gupshup_send_text(phone, recent_expenses_text(user_id))
+            return True
+
+        current = flow_row(user_id, phone)
+        if current and current["state"] == "awaiting_workspace":
+            match = re.fullmatch(r"(?:DESPESA\s+)?(\d{1,2})", upper)
+            if not match:
+                if provider == "gupshup":
+                    gupshup_send_text(phone, "Responda com o número da empresa ou envie CANCELAR.")
+                return True
+            try:
+                metadata = json.loads(current["metadata_json"] or "{}")
+            except Exception:
+                metadata = {}
+            options = metadata.get("options") or []
+            index = int(match.group(1)) - 1
+            if index < 0 or index >= len(options):
+                if provider == "gupshup":
+                    gupshup_send_text(phone, "Opção inválida. Responda com um dos números da lista.")
+                return True
+            selected = options[index]
+            if not workspace_role(selected["id"], user_id):
+                clear_flow(user_id, phone)
+                if provider == "gupshup":
+                    gupshup_send_text(phone, "Seu acesso a essa empresa não está mais ativo.")
+                return True
+            set_flow(user_id, phone, "capture", selected["id"], {"workspaceName": selected["name"]})
+            if provider == "gupshup":
+                gupshup_send_text(
+                    phone,
+                    f"Certo. Envie agora foto ou PDF dos comprovantes para {selected['name']}. "
+                    "Pode mandar vários. Quando terminar, envie SAIR.",
+                )
+            return True
+
+        return False
+
+    def ingest_whatsapp_document(document, user_id, phone, caption="", provider="gupshup", external_id=None):
+        if not document or not user_id or not phone:
+            return None
+
+        current = flow_row(user_id, phone)
+        explicit_caption = bool(re.search(r"(?i)\b(despesa|gasto|reembolso|comprovante)\b", str(caption or "")))
+
+        workspace_id = None
+        workspace_name = None
+        if current and current["state"] == "capture" and current["workspace_id"]:
+            workspace_id = current["workspace_id"]
+            try:
+                metadata = json.loads(current["metadata_json"] or "{}")
+            except Exception:
+                metadata = {}
+            workspace_name = metadata.get("workspaceName")
+        elif explicit_caption:
+            workspaces = active_workspaces(user_id)
+            if len(workspaces) == 1:
+                workspace_id = workspaces[0]["id"]
+                workspace_name = workspaces[0]["name"]
+                set_flow(user_id, phone, "capture", workspace_id, {"workspaceName": workspace_name})
+            elif len(workspaces) > 1:
+                begin_expense_flow(user_id, phone)
+                return {"captured": False, "reason": "workspace_required"}
+            else:
+                if provider == "gupshup":
+                    gupshup_send_text(phone, "Comprovante salvo na sua Inbox pessoal. Você ainda não participa de uma empresa DocWallet.")
+                return {"captured": False, "reason": "no_workspace"}
+        elif current and current["state"] == "awaiting_workspace":
+            if provider == "gupshup":
+                gupshup_send_text(phone, "O arquivo foi salvo na sua Inbox pessoal. Escolha primeiro a empresa pelo número da lista para enviá-lo como despesa.")
+            return {"captured": False, "reason": "workspace_required"}
+        else:
+            return None
+
+        if not workspace_role(workspace_id, user_id):
+            clear_flow(user_id, phone)
+            return {"captured": False, "reason": "workspace_access_lost"}
+
+        row = create_expense(document, user_id, workspace_id, caption, f"whatsapp_{provider}")
+
+        amount = (
+            f"R$ {row['amount_cents'] / 100:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            if row["amount_cents"] is not None
+            else "valor ainda não identificado"
+        )
+        merchant = row["merchant"] or "estabelecimento a revisar"
+        status_note = (
+            "Já registrei e enviei para a empresa."
+            if row["status"] == "submitted"
+            else "O comprovante foi registrado, mas alguns dados precisam de revisão."
+        )
+        if provider == "gupshup":
+            gupshup_send_text(
+                phone,
+                f"Comprovante recebido ✅\n{amount} • {merchant}\n"
+                f"Empresa: {workspace_name or row['workspace_name']}\n{status_note}\n"
+                "Pode enviar o próximo comprovante ou escrever SAIR.",
+            )
+
+        if current:
+            set_flow(user_id, phone, "capture", workspace_id, {"workspaceName": workspace_name or row["workspace_name"]})
+
+        return {
+            "captured": True,
+            "expenseId": row["id"],
+            "workspaceId": workspace_id,
+            "status": row["status"],
+            "amountCents": row["amount_cents"],
+            "merchant": row["merchant"],
+            "category": row["category"],
+        }
+
+    with app.app_context():
+        ddl = [
+            """
+            CREATE TABLE IF NOT EXISTS dw_whatsapp_flows (
+                id VARCHAR(36) PRIMARY KEY,
+                user_id VARCHAR(36) NOT NULL,
+                phone_e164 VARCHAR(32) NOT NULL,
+                intent VARCHAR(60) NOT NULL,
+                state VARCHAR(60) NOT NULL,
+                workspace_id VARCHAR(36),
+                metadata_json TEXT,
+                expires_at TIMESTAMP NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_dw_whatsapp_flows_user ON dw_whatsapp_flows(user_id, phone_e164, expires_at)",
+            """
+            CREATE TABLE IF NOT EXISTS dw_expense_submissions (
+                id VARCHAR(36) PRIMARY KEY,
+                workspace_id VARCHAR(36),
+                user_id VARCHAR(36) NOT NULL,
+                document_id VARCHAR(36) NOT NULL,
+                source VARCHAR(80) NOT NULL,
+                status VARCHAR(40) NOT NULL DEFAULT 'submitted',
+                expense_date DATE,
+                amount_cents INTEGER,
+                currency VARCHAR(16) NOT NULL DEFAULT 'BRL',
+                merchant VARCHAR(180),
+                category VARCHAR(80),
+                trip_label VARCHAR(180),
+                cost_center VARCHAR(120),
+                purpose VARCHAR(500),
+                caption TEXT,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL
+            )
+            """,
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_dw_expense_document ON dw_expense_submissions(document_id)",
+            "CREATE INDEX IF NOT EXISTS idx_dw_expense_workspace ON dw_expense_submissions(workspace_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_dw_expense_user ON dw_expense_submissions(user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_dw_expense_status ON dw_expense_submissions(workspace_id, status, created_at)",
+        ]
+        for statement in ddl:
+            db.session.execute(text(statement))
+        db.session.commit()
+
+    @app.get("/api/expenses/mine")
+    @auth_required
+    def list_my_expenses():
+        rows = db.session.execute(text("""
+            SELECT e.*, d.name AS document_name, w.name AS workspace_name,
+                   u.name AS employee_name, u.email AS employee_email
+              FROM dw_expense_submissions e
+              JOIN documents d ON d.id = e.document_id
+              LEFT JOIN dw_workspaces w ON w.id = e.workspace_id
+              LEFT JOIN users u ON u.id = e.user_id
+             WHERE e.user_id = :u
+             ORDER BY e.created_at DESC
+             LIMIT 100
+        """), {"u": request.user.id}).mappings().all()
+        return jsonify({"success": True, "expenses": [expense_payload(row) for row in rows]})
+
+    @app.get("/api/workspaces/<workspace_id>/expenses")
+    @auth_required
+    def list_workspace_expenses(workspace_id):
+        role = workspace_role(workspace_id, request.user.id)
+        if not role:
+            return fail("Workspace não encontrado ou sem acesso.", 404)
+
+        status_filter = clean(request.args.get("status"), 40)
+        clauses = ["e.workspace_id = :w"]
+        params = {"w": workspace_id}
+        if role == "member":
+            clauses.append("e.user_id = :u")
+            params["u"] = request.user.id
+        if status_filter:
+            clauses.append("e.status = :status")
+            params["status"] = status_filter
+
+        where = " AND ".join(clauses)
+        rows = db.session.execute(text(f"""
+            SELECT e.*, d.name AS document_name, w.name AS workspace_name,
+                   u.name AS employee_name, u.email AS employee_email
+              FROM dw_expense_submissions e
+              JOIN documents d ON d.id = e.document_id
+              LEFT JOIN dw_workspaces w ON w.id = e.workspace_id
+              LEFT JOIN users u ON u.id = e.user_id
+             WHERE {where}
+             ORDER BY e.created_at DESC
+             LIMIT 250
+        """), params).mappings().all()
+
+        visible_rows = list(rows)
+        total_cents = sum(int(row["amount_cents"] or 0) for row in visible_rows)
+        summary = {
+            "count": len(visible_rows),
+            "totalCents": total_cents,
+            "needsReview": sum(1 for row in visible_rows if row["status"] == "needs_review"),
+            "submitted": sum(1 for row in visible_rows if row["status"] == "submitted"),
+            "approved": sum(1 for row in visible_rows if row["status"] == "approved"),
+            "rejected": sum(1 for row in visible_rows if row["status"] == "rejected"),
+        }
+        return jsonify({
+            "success": True,
+            "role": role,
+            "summary": summary,
+            "expenses": [expense_payload(row) for row in visible_rows],
+        })
+
+    @app.patch("/api/workspaces/<workspace_id>/expenses/<expense_id>")
+    @auth_required
+    def update_workspace_expense(workspace_id, expense_id):
+        role = workspace_role(workspace_id, request.user.id)
+        if role not in {"owner", "admin", "manager"}:
+            return fail("Somente gestores podem revisar despesas.", 403)
+
+        row = db.session.execute(text("""
+            SELECT id FROM dw_expense_submissions
+             WHERE id = :id AND workspace_id = :w
+             LIMIT 1
+        """), {"id": expense_id, "w": workspace_id}).first()
+        if not row:
+            return fail("Despesa não encontrada.", 404)
+
+        body = request.get_json(silent=True) or {}
+        status_value = clean(body.get("status"), 40)
+        if status_value and status_value not in {"submitted", "needs_review", "approved", "rejected"}:
+            return fail("Status de despesa inválido.", 400)
+
+        amount_cents = body.get("amountCents")
+        if amount_cents is not None:
+            try:
+                amount_cents = int(amount_cents)
+                if amount_cents < 0:
+                    raise ValueError()
+            except Exception:
+                return fail("Valor da despesa inválido.", 400)
+
+        expense_date = parse_date(body.get("expenseDate")) if "expenseDate" in body else None
+        params = {
+            "id": expense_id,
+            "w": workspace_id,
+            "status": status_value or None,
+            "amount_cents": amount_cents,
+            "merchant": clean(body.get("merchant"), 180) if "merchant" in body else None,
+            "category": clean(body.get("category"), 80) if "category" in body else None,
+            "trip_label": clean(body.get("tripLabel"), 180) if "tripLabel" in body else None,
+            "cost_center": clean(body.get("costCenter"), 120) if "costCenter" in body else None,
+            "purpose": clean(body.get("purpose"), 500) if "purpose" in body else None,
+            "expense_date": expense_date,
+            "updated": now(),
+        }
+
+        sets = ["updated_at = :updated"]
+        for key, column in [
+            ("status", "status"),
+            ("amountCents", "amount_cents"),
+            ("merchant", "merchant"),
+            ("category", "category"),
+            ("tripLabel", "trip_label"),
+            ("costCenter", "cost_center"),
+            ("purpose", "purpose"),
+            ("expenseDate", "expense_date"),
+        ]:
+            if key in body:
+                sets.append(f"{column} = :{column}")
+
+        db.session.execute(text(f"""
+            UPDATE dw_expense_submissions
+               SET {", ".join(sets)}
+             WHERE id = :id AND workspace_id = :w
+        """), params)
+        db.session.commit()
+        log("expense.review", request.user.id, "expense", expense_id, {
+            "workspace_id": workspace_id,
+            "status": status_value or "unchanged",
+        })
+
+        updated = db.session.execute(text("""
+            SELECT e.*, d.name AS document_name, w.name AS workspace_name,
+                   u.name AS employee_name, u.email AS employee_email
+              FROM dw_expense_submissions e
+              JOIN documents d ON d.id = e.document_id
+              LEFT JOIN dw_workspaces w ON w.id = e.workspace_id
+              LEFT JOIN users u ON u.id = e.user_id
+             WHERE e.id = :id
+        """), {"id": expense_id}).mappings().first()
+        return jsonify({"success": True, "expense": expense_payload(updated)})
+
+    app.extensions["docwallet_expense_handle_text"] = handle_whatsapp_text
+    app.extensions["docwallet_expense_ingest"] = ingest_whatsapp_document
+    print("DocWallet WhatsApp Expenses installed.")
