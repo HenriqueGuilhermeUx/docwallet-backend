@@ -1,0 +1,203 @@
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+DB_PATH = "/tmp/docwallet-whatsapp-assistant-test.db"
+try:
+    Path(DB_PATH).unlink()
+except FileNotFoundError:
+    pass
+
+os.environ["DATABASE_URL"] = "sqlite:///" + DB_PATH
+os.environ["UPLOAD_DIR"] = "/tmp/docwallet-whatsapp-assistant-uploads"
+os.environ["JWT_SECRET"] = "assistant-ci-secret"
+os.environ["GUPSHUP_WEBHOOK_TOKEN"] = "assistant-ci-webhook"
+os.environ["GUPSHUP_APP_NAME"] = "DocWallet"
+os.environ["GUPSHUP_BUSINESS_DISPLAY_NUMBER"] = "+5511999991111"
+os.environ.pop("GUPSHUP_API_KEY", None)
+
+from app import app, db  # noqa: E402
+
+client = app.test_client()
+
+email = "assistant-ci@example.com"
+password = "assistant-ci-password"
+response = client.post("/api/auth/register", json={
+    "name": "Assistant CI",
+    "email": email,
+    "password": password,
+})
+assert response.status_code in (200, 201), response.get_data(as_text=True)
+token = response.get_json()["token"]
+headers = {"Authorization": "Bearer " + token}
+
+routes = {rule.rule for rule in app.url_map.iter_rules()}
+assert "/api/inbox/whatsapp/help" in routes
+
+help_response = client.get("/api/inbox/whatsapp/help", headers=headers)
+assert help_response.status_code == 200, help_response.get_data(as_text=True)
+help_payload = help_response.get_json()
+commands = {item["command"] for item in help_payload["commands"]}
+for expected in {"MENU", "DESPESA", "DOCUMENTO", "CONTRATO", "ASSINATURAS", "PENDENCIAS", "EQUIPE", "BUSCAR"}:
+    assert expected in commands
+assert help_payload["links"]["howTo"].endswith("/como-usar")
+
+link = client.post("/api/inbox/whatsapp/link-code", headers=headers).get_json()
+assert link["success"] is True
+phone = "5511987654123"
+
+linked_payload = {
+    "app": "DocWallet",
+    "timestamp": 1796161000000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "assistant-link-1",
+        "source": phone,
+        "type": "text",
+        "payload": {"text": "VINCULAR " + link["code"]},
+        "sender": {"phone": phone, "name": "Assistant CI"},
+    },
+}
+linked = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=assistant-ci-webhook",
+    json=linked_payload,
+)
+assert linked.status_code == 200
+
+menu_payload = {
+    "app": "DocWallet",
+    "timestamp": 1796161001000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "assistant-menu-1",
+        "source": phone,
+        "type": "text",
+        "payload": {"text": "MENU"},
+        "sender": {"phone": phone, "name": "Assistant CI"},
+    },
+}
+menu = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=assistant-ci-webhook",
+    json=menu_payload,
+)
+assert menu.status_code == 200
+
+list_payload = {
+    "app": "DocWallet",
+    "timestamp": 1796161002000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "assistant-list-1",
+        "source": phone,
+        "type": "list_reply",
+        "payload": {
+            "title": "Criar contrato",
+            "postbackText": "MENU_CONTRATO",
+            "id": "menu-contract",
+        },
+        "sender": {"phone": phone, "name": "Assistant CI"},
+    },
+}
+list_reply = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=assistant-ci-webhook",
+    json=list_payload,
+)
+assert list_reply.status_code == 200
+
+button_payload = {
+    "app": "DocWallet",
+    "timestamp": 1796161003000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "assistant-button-1",
+        "source": phone,
+        "type": "button_reply",
+        "payload": {
+            "title": "Pendências",
+            "postbackText": "MENU_PENDENCIAS",
+        },
+        "sender": {"phone": phone, "name": "Assistant CI"},
+    },
+}
+button_reply = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=assistant-ci-webhook",
+    json=button_payload,
+)
+assert button_reply.status_code == 200
+
+with app.app_context():
+    rows = db.session.execute(db.text("""
+        SELECT external_id, message_type, status, metadata_json
+          FROM dw_inbound_events
+         WHERE provider = 'gupshup'
+           AND external_id IN ('assistant-menu-1', 'assistant-list-1', 'assistant-button-1')
+         ORDER BY external_id
+    """)).mappings().all()
+
+assert len(rows) == 3
+for row in rows:
+    assert row["status"] == "assistant_command", row
+    assert row["message_type"] in {"text", "list_reply", "button_reply"}
+    assert '"command":"assistant"' in (row["metadata_json"] or "")
+
+assistant_handler = app.extensions.get("docwallet_whatsapp_assistant_text")
+assert assistant_handler is not None
+with app.app_context():
+    user_id = db.session.execute(
+        db.text("SELECT id FROM users WHERE email = :email"),
+        {"email": email},
+    ).scalar_one()
+    assert assistant_handler(user_id, "+" + phone, "CONTRATO", provider="gupshup") is True
+
+    flow = db.session.execute(db.text("""
+        SELECT state, data_json
+          FROM dw_whatsapp_assistant_flows
+         WHERE user_id = :u
+         ORDER BY updated_at DESC
+         LIMIT 1
+    """), {"u": user_id}).mappings().first()
+    assert flow is not None
+    assert flow["state"] == "choose_type"
+
+    assert assistant_handler(user_id, "+" + phone, "CONTRACT_TYPE:prestacao_servicos", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Empresa Alpha Ltda", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Cliente Beta Ltda", provider="gupshup") is True
+    assert assistant_handler(
+        user_id,
+        "+" + phone,
+        "Prestação de consultoria mensal por R$ 5.000 durante 12 meses.",
+        provider="gupshup",
+    ) is True
+
+    contract = db.session.execute(db.text("""
+        SELECT contract_type, title, party_a, party_b, description
+          FROM contracts
+         WHERE user_id = :u
+         ORDER BY created_at DESC
+         LIMIT 1
+    """), {"u": user_id}).mappings().first()
+    assert contract is not None
+    assert contract["contract_type"] == "prestacao_servicos"
+    assert contract["party_a"] == "Empresa Alpha Ltda"
+    assert contract["party_b"] == "Cliente Beta Ltda"
+    assert "consultoria mensal" in contract["description"]
+
+    flow_after = db.session.execute(db.text("""
+        SELECT 1
+          FROM dw_whatsapp_assistant_flows
+         WHERE user_id = :u
+         LIMIT 1
+    """), {"u": user_id}).first()
+    assert flow_after is None
+
+    assert assistant_handler(user_id, "+" + phone, "ASSINATURAS", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "BUSCAR", provider="gupshup") is True
+
+print("DocWallet WhatsApp assistant smoke: OK")

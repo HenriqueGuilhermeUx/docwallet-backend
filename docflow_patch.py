@@ -37,6 +37,14 @@ _dw_install_expenses(app, db, Document, require_auth, error_response, audit)
 # END_DW_EXPENSES_INSTALL
 """
 
+assistant_snippet = """
+
+# BEGIN_DW_WHATSAPP_ASSISTANT_INSTALL
+from dw_whatsapp_assistant import install_whatsapp_assistant as _dw_install_whatsapp_assistant
+_dw_install_whatsapp_assistant(app, db, require_auth, error_response, audit, Contract, generate_contract_content)
+# END_DW_WHATSAPP_ASSISTANT_INSTALL
+"""
+
 growth_snippet = """
 
 # BEGIN_DW_GROWTH_INSTALL
@@ -81,6 +89,14 @@ if 'BEGIN_DW_EXPENSES_INSTALL' not in text:
         text = text.replace('# END_DW_WORKSPACE_INSTALL', '# END_DW_WORKSPACE_INSTALL' + expense_snippet)
     else:
         text = text.replace('\n\nif __name__ == "__main__":', expense_snippet + '\n\nif __name__ == "__main__":')
+
+if 'BEGIN_DW_WHATSAPP_ASSISTANT_INSTALL' not in text:
+    if '# END_DW_EXPENSES_INSTALL' in text:
+        text = text.replace('# END_DW_EXPENSES_INSTALL', '# END_DW_EXPENSES_INSTALL' + assistant_snippet)
+    elif '# END_DW_GROWTH_INSTALL' in text:
+        text = text.replace('# END_DW_GROWTH_INSTALL', '# END_DW_GROWTH_INSTALL' + assistant_snippet)
+    else:
+        text = text.replace('\n\nif __name__ == "__main__":', assistant_snippet + '\n\nif __name__ == "__main__":')
 
 path.write_text(text, encoding='utf-8')
 print('DocFlow patch applied.')
