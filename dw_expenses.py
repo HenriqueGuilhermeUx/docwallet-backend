@@ -684,6 +684,66 @@ def install_expenses(app, db, Document, auth_required, fail, log):
             db.session.execute(text(statement))
         db.session.commit()
 
+    @app.get("/api/workspaces/<workspace_id>/expenses/duplicates")
+    @auth_required
+    def workspace_expense_duplicates(workspace_id):
+        # Exact content matches are a review signal, not proof of fraud.
+        # Do not expose hashes, personal Inbox records, or other companies.
+        role = workspace_role(workspace_id, request.user.id)
+        if not role:
+            return fail("Workspace não encontrado ou sem acesso.", 404)
+        if role not in {"owner", "admin", "manager"}:
+            return fail("Somente gestores podem consultar duplicidades da empresa.", 403)
+        rows = db.session.execute(text("""
+            WITH scoped AS (
+                SELECT e.id, e.user_id, e.document_id, e.amount_cents, e.currency,
+                       e.status, e.created_at, d.file_hash, d.name AS document_name
+                  FROM dw_expense_submissions e
+                  JOIN documents d ON d.id = e.document_id AND d.user_id = e.user_id
+                 WHERE e.workspace_id = :w
+                   AND d.file_hash IS NOT NULL AND LENGTH(d.file_hash) = 64
+            ), repeated AS (
+                SELECT file_hash, COUNT(*) AS matches, MAX(created_at) AS latest
+                  FROM scoped
+                 GROUP BY file_hash
+                HAVING COUNT(*) > 1
+                 ORDER BY latest DESC, file_hash
+                 LIMIT 51
+            ), ranked AS (
+                SELECT s.*, r.matches, r.latest,
+                       ROW_NUMBER() OVER (PARTITION BY s.file_hash ORDER BY s.created_at DESC, s.id) AS position
+                  FROM scoped s
+                  JOIN repeated r ON r.file_hash = s.file_hash
+            )
+            SELECT id, user_id, document_id, amount_cents, currency, status,
+                   created_at, document_name, file_hash, matches, latest
+              FROM ranked
+             WHERE position <= 10
+             ORDER BY latest DESC, file_hash, position
+        """), {"w": workspace_id}).mappings().all()
+        groups = {}
+        for row in rows:
+            group = groups.setdefault(row["file_hash"], {
+                "reason": "identical_file_content",
+                "matchCount": int(row["matches"]),
+                "receipts": [],
+            })
+            group["receipts"].append({
+                "expenseId": row["id"],
+                "documentId": row["document_id"],
+                "employeeId": row["user_id"],
+                "documentName": row["document_name"],
+                "amountCents": row["amount_cents"],
+                "currency": row["currency"],
+                "status": row["status"],
+                "createdAt": iso(row["created_at"]),
+            })
+        visible = list(groups.values())
+        return jsonify({
+            "success": True, "groups": visible[:50], "hasMore": len(visible) > 50,
+            "matchType": "exact_file_only", "reviewRequired": True,
+        })
+
     @app.get("/api/expenses/mine")
     @auth_required
     def list_my_expenses():
