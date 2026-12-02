@@ -266,4 +266,58 @@ with app.app_context():
 for table in {"dw_whatsapp_flows", "dw_expense_submissions"}:
     assert table in tables, f"missing table: {table}"
 
+# Reports preserve currency, missing values and role boundaries.
+report_url = f"/api/workspaces/{workspace_id}/expenses/report"
+assert client.get(report_url).status_code == 401
+report = client.get(report_url, headers=headers).get_json()
+assert report["scope"] == "workspace"
+assert report["groupsTruncated"] is False
+brl = next(row for row in report["totalsByCurrency"] if row["currency"] == "BRL")
+assert brl["count"] == 3
+assert brl["knownTotalCents"] == 5880
+assert brl["missingAmountCount"] == 1
+assert brl["approvedTotalCents"] == 3890
+assert brl["needsReview"] == 2
+assert next(row for row in report["groups"] if row["label"] == "SP")["approvedTotalCents"] == 3890
+for query in ("groupBy=invalid", "from=2026-02-30", "from=2026-12-02&to=2026-12-01"):
+    assert client.get(report_url + "?" + query, headers=headers).status_code == 400
+for dimension in ("costCenter", "category"):
+    assert client.get(report_url + "?groupBy=" + dimension, headers=headers).get_json()["groupBy"] == dimension
+
+outsider = client.post("/api/auth/register", json={
+    "name": "Report outsider", "email": "report-outsider@example.com", "password": password
+})
+assert outsider.status_code in (200, 201)
+outsider_headers = {"Authorization": "Bearer " + outsider.get_json()["token"]}
+assert client.get(report_url, headers=outsider_headers).status_code == 404
+
+# A second employee's receipt must be visible to a manager but not a member.
+# The report is read-only and does not depend on attachment contents.
+with app.app_context():
+    other_id = db.session.execute(db.text("SELECT id FROM users WHERE email = :email"),
+        {"email": "report-outsider@example.com"}).scalar_one()
+    db.session.execute(db.text("""
+        INSERT INTO dw_expense_submissions
+        (id, workspace_id, user_id, document_id, source, status, expense_date,
+         amount_cents, currency, trip_label, cost_center, created_at, updated_at)
+        VALUES (:id, :w, :u, :d, 'test', 'rejected', '2026-12-01',
+                2500, 'USD', 'SP', 'Sales', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    """), {"id": str(uuid.uuid4()), "w": workspace_id, "u": other_id, "d": str(uuid.uuid4())})
+    db.session.commit()
+
+report = client.get(report_url, headers=headers).get_json()
+assert {row["currency"] for row in report["totalsByCurrency"]} == {"BRL", "USD"}
+usd = next(row for row in report["totalsByCurrency"] if row["currency"] == "USD")
+assert usd["rejectedTotalCents"] == 2500 and usd["approvedTotalCents"] == 0
+dated = client.get(report_url + "?from=2026-12-01&to=2026-12-01", headers=headers).get_json()
+assert any(row["currency"] == "USD" for row in dated["totalsByCurrency"])
+with app.app_context():
+    db.session.execute(db.text("UPDATE dw_workspace_members SET role = 'member' WHERE workspace_id = :w AND user_id = :u"),
+        {"w": workspace_id, "u": user_id})
+    db.session.commit()
+member_report = client.get(report_url, headers=headers).get_json()
+assert member_report["scope"] == "own"
+assert {row["currency"] for row in member_report["totalsByCurrency"]} == {"BRL"}
+assert member_report["totalsByCurrency"][0]["count"] == 3
+
 print("DocWallet WhatsApp expense receipts smoke: OK")
