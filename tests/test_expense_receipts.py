@@ -175,6 +175,50 @@ mine = client.get("/api/expenses/mine", headers=headers)
 assert mine.status_code == 200
 assert mine.get_json()["expenses"][0]["id"] == expense_id
 
+# Period reports: scope, exact grouping, currencies and status separation.
+member_email = "expense-member-report-ci@example.com"
+member_reg = client.post("/api/auth/register", json={"name": "Membro Relatório CI", "email": member_email, "password": password})
+assert member_reg.status_code in (200, 201)
+member_headers = {"Authorization": "Bearer " + member_reg.get_json()["token"]}
+outsider_reg = client.post("/api/auth/register", json={"name": "Externo Relatório CI", "email": "expense-outsider-report-ci@example.com", "password": password})
+assert outsider_reg.status_code in (200, 201)
+outsider_headers = {"Authorization": "Bearer " + outsider_reg.get_json()["token"]}
+
+with app.app_context():
+    member_id = db.session.execute(db.text("SELECT id FROM users WHERE email = :e"), {"e": member_email}).scalar_one()
+    db.session.execute(db.text("INSERT INTO dw_workspace_members (workspace_id,user_id,role,status,created_at) VALUES (:w,:u,'member','active',CURRENT_TIMESTAMP)"), {"w": workspace_id, "u": member_id})
+    db.session.execute(db.text("UPDATE dw_expense_submissions SET expense_date = '2026-11-15' WHERE id = :id"), {"id": expense_id})
+    for currency, amount, status, trip in [("BRL", 1000, "submitted", "SP"), ("USD", 2500, "needs_review", "NY"), ("BRL", None, "needs_review", "SP"), ("BRL", 500, "rejected", "SP")]:
+        doc = Document(user_id=member_id, name="Teste relatório", original_filename="test.txt", stored_filename=uuid.uuid4().hex + ".txt", file_path="/tmp/synthetic-report", file_type="text/plain", file_hash="a"*64, file_size=0)
+        db.session.add(doc)
+        db.session.flush()
+        db.session.execute(db.text("""
+            INSERT INTO dw_expense_submissions (id,workspace_id,user_id,document_id,source,status,expense_date,amount_cents,currency,trip_label,created_at,updated_at)
+            VALUES (:id,:w,:u,:d,'synthetic_ci',:s,'2026-11-15',:a,:c,:t,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        """), {"id": str(uuid.uuid4()), "w": workspace_id, "u": member_id, "d": doc.id, "s": status, "a": amount, "c": currency, "t": trip})
+    db.session.commit()
+
+report_path = f"/api/workspaces/{workspace_id}/expenses/report?start=2026-11-01&end=2026-11-30"
+report = client.get(report_path + "&groupBy=trip", headers=headers)
+assert report.status_code == 200, report.get_data(as_text=True)
+report = report.get_json()
+totals = {item["currency"]: item for item in report["totalsByCurrency"]}
+assert totals["BRL"]["receiptCount"] == 4
+assert totals["BRL"]["approvedCents"] == 3890
+assert totals["BRL"]["pendingCents"] == 1000
+assert totals["BRL"]["rejectedCents"] == 500
+assert totals["BRL"]["missingAmountCount"] == 1
+assert totals["USD"]["pendingCents"] == 2500
+assert len(report["groups"]) == 2
+member_report = client.get(report_path + "&groupBy=employee", headers=member_headers)
+assert member_report.status_code == 200, member_report.get_data(as_text=True)
+assert all(row["groupKey"] == member_id for row in member_report.get_json()["groups"])
+assert all(row["approvedCents"] == 0 for row in member_report.get_json()["totalsByCurrency"])
+assert client.get(report_path, headers=outsider_headers).status_code == 404
+assert client.get(report_path).status_code == 401
+assert client.get(report_path + "&groupBy=invalid", headers=headers).status_code == 400
+assert client.get(f"/api/workspaces/{workspace_id}/expenses/report?start=2024-01-01&end=2026-11-30", headers=headers).status_code == 400
+
 # Explicit privacy regression: once expense mode is closed, an ordinary personal
 # upload must NOT be shared with the company automatically.
 handler = app.extensions.get("docwallet_expense_handle_text")
