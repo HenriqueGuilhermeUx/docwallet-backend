@@ -27,6 +27,16 @@ _dw_install_workspace(app, db, Document, require_auth, error_response, audit)
 # END_DW_WORKSPACE_INSTALL
 """
 
+
+
+expense_snippet = """
+
+# BEGIN_DW_EXPENSES_INSTALL
+from dw_expenses import install_expenses as _dw_install_expenses
+_dw_install_expenses(app, db, Document, require_auth, error_response, audit)
+# END_DW_EXPENSES_INSTALL
+"""
+
 growth_snippet = """
 
 # BEGIN_DW_GROWTH_INSTALL
@@ -62,6 +72,15 @@ if 'BEGIN_DW_GROWTH_INSTALL' not in text:
         text = text.replace('# END_DW_DOCFLOW_SIGN_BRIDGE_INSTALL', '# END_DW_DOCFLOW_SIGN_BRIDGE_INSTALL' + growth_snippet)
     else:
         text = text.replace('\n\nif __name__ == "__main__":', growth_snippet + '\n\nif __name__ == "__main__":')
+
+
+if 'BEGIN_DW_EXPENSES_INSTALL' not in text:
+    if '# END_DW_GROWTH_INSTALL' in text:
+        text = text.replace('# END_DW_GROWTH_INSTALL', '# END_DW_GROWTH_INSTALL' + expense_snippet)
+    elif '# END_DW_WORKSPACE_INSTALL' in text:
+        text = text.replace('# END_DW_WORKSPACE_INSTALL', '# END_DW_WORKSPACE_INSTALL' + expense_snippet)
+    else:
+        text = text.replace('\n\nif __name__ == "__main__":', expense_snippet + '\n\nif __name__ == "__main__":')
 
 path.write_text(text, encoding='utf-8')
 print('DocFlow patch applied.')
