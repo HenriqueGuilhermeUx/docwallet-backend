@@ -728,6 +728,98 @@ def install_expenses(app, db, Document, auth_required, fail, log):
             "expenses": [expense_payload(row) for row in visible_rows],
         })
 
+    @app.get("/api/workspaces/<workspace_id>/expenses/report")
+    @auth_required
+    def workspace_expense_report(workspace_id):
+        role = workspace_role(workspace_id, request.user.id)
+        if role not in {"owner", "admin", "manager", "member"}:
+            return fail("Workspace não encontrado ou sem acesso.", 404)
+
+        # Expense date is preferred. For undated receipts, use submission date;
+        # this explicit fallback avoids silently dropping reviewable items.
+        today = dt.datetime.utcnow().date()
+        start_raw = request.args.get("start", today.replace(day=1).isoformat())
+        end_raw = request.args.get("end", today.isoformat())
+        try:
+            start = dt.date.fromisoformat(start_raw)
+            end = dt.date.fromisoformat(end_raw)
+            if start.isoformat() != start_raw or end.isoformat() != end_raw:
+                raise ValueError()
+            if end < start or (end - start).days > 365:
+                raise ValueError()
+        except (ValueError, TypeError):
+            return fail("Informe start e end no formato AAAA-MM-DD, com período de até 366 dias.", 400)
+
+        group_by = request.args.get("groupBy", "trip")
+        groups = {
+            "trip": ("COALESCE(NULLIF(e.trip_label, ''), 'Sem viagem/projeto')", "NULL"),
+            "employee": ("e.user_id", "COALESCE(u.name, 'Funcionário')"),
+            "costCenter": ("COALESCE(NULLIF(e.cost_center, ''), 'Sem centro de custo')", "NULL"),
+            "category": ("COALESCE(NULLIF(e.category, ''), 'Sem categoria')", "NULL"),
+        }
+        if group_by not in groups:
+            return fail("Agrupamento inválido.", 400)
+        group_expr, label_expr = groups[group_by]
+        currency_expr = "COALESCE(NULLIF(e.currency, ''), 'BRL')"
+        clauses = [
+            "e.workspace_id = :w",
+            "COALESCE(e.expense_date, DATE(e.created_at)) >= :start",
+            "COALESCE(e.expense_date, DATE(e.created_at)) <= :end",
+        ]
+        params = {"w": workspace_id, "start": start.isoformat(), "end": end.isoformat()}
+        if role == "member":
+            clauses.append("e.user_id = :u")
+            params["u"] = request.user.id
+        where = " AND ".join(clauses)
+        aggregates = """
+            COUNT(*) AS receipt_count,
+            SUM(CASE WHEN e.amount_cents IS NULL THEN 1 ELSE 0 END) AS missing_amount_count,
+            SUM(CASE WHEN e.status = 'needs_review' THEN 1 ELSE 0 END) AS needs_review_count,
+            SUM(CASE WHEN e.status = 'submitted' THEN 1 ELSE 0 END) AS submitted_count,
+            SUM(CASE WHEN e.status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+            SUM(CASE WHEN e.status = 'rejected' THEN 1 ELSE 0 END) AS rejected_count,
+            SUM(CASE WHEN e.status = 'approved' THEN COALESCE(e.amount_cents, 0) ELSE 0 END) AS approved_cents,
+            SUM(CASE WHEN e.status IN ('submitted','needs_review') THEN COALESCE(e.amount_cents, 0) ELSE 0 END) AS pending_cents,
+            SUM(CASE WHEN e.status = 'rejected' THEN COALESCE(e.amount_cents, 0) ELSE 0 END) AS rejected_cents
+        """
+        rows = db.session.execute(text(f"""
+            SELECT {group_expr} AS group_key, {label_expr} AS group_label,
+                   {currency_expr} AS currency, {aggregates}
+              FROM dw_expense_submissions e
+              LEFT JOIN users u ON u.id = e.user_id
+             WHERE {where}
+             GROUP BY {group_expr}, {label_expr if group_by == 'employee' else group_expr}, {currency_expr}
+             ORDER BY group_key, currency
+             LIMIT 501
+        """), params).mappings().all()
+        if len(rows) > 500:
+            return fail("Muitos grupos no período. Reduza o intervalo.", 400)
+
+        totals = {}
+        items = []
+        keys = {
+            "receiptCount": "receipt_count", "missingAmountCount": "missing_amount_count",
+            "needsReviewCount": "needs_review_count", "submittedCount": "submitted_count",
+            "approvedCount": "approved_count", "rejectedCount": "rejected_count",
+            "approvedCents": "approved_cents", "pendingCents": "pending_cents",
+            "rejectedCents": "rejected_cents",
+        }
+        for row in rows:
+            currency = row["currency"]
+            values = {key: int(row[column] or 0) for key, column in keys.items()}
+            totals.setdefault(currency, {key: 0 for key in keys})
+            for key, value in values.items():
+                totals[currency][key] += value
+            items.append({"groupKey": row["group_key"], "label": row["group_label"] or row["group_key"],
+                          "currency": currency, **values})
+        return jsonify({
+            "success": True, "role": role, "groupBy": group_by,
+            "start": start.isoformat(), "end": end.isoformat(),
+            "dateBasis": "expense_date_or_submission_date",
+            "totalsByCurrency": [{"currency": currency, **values} for currency, values in sorted(totals.items())],
+            "groups": items,
+        })
+
     @app.patch("/api/workspaces/<workspace_id>/expenses/<expense_id>")
     @auth_required
     def update_workspace_expense(workspace_id, expense_id):
