@@ -176,6 +176,17 @@ with app.app_context():
         provider="gupshup",
     ) is True
 
+    # Input alone must not create a contract; only explicit confirmation does.
+    assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 0
+    review = db.session.execute(db.text("SELECT state FROM dw_whatsapp_assistant_flows WHERE user_id = :u"), {"u": user_id}).scalar_one()
+    assert review == "review"
+    assert assistant_handler(user_id, "+" + phone, "EDITAR CONDIÇÕES", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Prestação de consultoria mensal por R$ 4.500 durante 6 meses.", provider="gupshup") is True
+    assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 0
+    assert assistant_handler(user_id, "+" + phone, "CONFIRMAR MINUTA", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "CONFIRMAR MINUTA", provider="gupshup") is True
+    assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 1
+
     contract = db.session.execute(db.text("""
         SELECT contract_type, title, party_a, party_b, description
           FROM contracts
@@ -188,6 +199,8 @@ with app.app_context():
     assert contract["party_a"] == "Empresa Alpha Ltda"
     assert contract["party_b"] == "Cliente Beta Ltda"
     assert "consultoria mensal" in contract["description"]
+    assert "4.500" in contract["description"]
+    assert "6 meses" in contract["description"]
 
     flow_after = db.session.execute(db.text("""
         SELECT 1
@@ -196,6 +209,16 @@ with app.app_context():
          LIMIT 1
     """), {"u": user_id}).first()
     assert flow_after is None
+
+    # Typed template selection and cancellation do not persist a new contract.
+    assert assistant_handler(user_id, "+" + phone, "CONTRATO", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Compra e venda", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Parte A Exemplo", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Parte B Exemplo", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Venda de equipamento por R$ 500.", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "CANCELAR", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "CONFIRMAR MINUTA", provider="gupshup") is True
+    assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 1
 
     assert assistant_handler(user_id, "+" + phone, "ASSINATURAS", provider="gupshup") is True
     assert assistant_handler(user_id, "+" + phone, "BUSCAR", provider="gupshup") is True
