@@ -1,0 +1,238 @@
+import hashlib
+import os
+import sys
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+DB_PATH = "/tmp/docwallet-expense-test.db"
+try:
+    Path(DB_PATH).unlink()
+except FileNotFoundError:
+    pass
+
+os.environ["DATABASE_URL"] = "sqlite:///" + DB_PATH
+os.environ["UPLOAD_DIR"] = "/tmp/docwallet-expense-uploads"
+os.environ["JWT_SECRET"] = "expense-ci-secret"
+os.environ["DOCUMENT_INTELLIGENCE_ENABLED"] = "true"
+os.environ["DOCUMENT_INTELLIGENCE_PROVIDER"] = "internal"
+os.environ["GUPSHUP_WEBHOOK_TOKEN"] = "expense-ci-webhook"
+os.environ["GUPSHUP_APP_NAME"] = "DocWallet"
+os.environ["GUPSHUP_BUSINESS_DISPLAY_NUMBER"] = "+5511999991111"
+os.environ.pop("GUPSHUP_API_KEY", None)
+
+from app import app, db, Document  # noqa: E402
+
+client = app.test_client()
+
+email = "expense-ci@example.com"
+password = "expense-ci-password"
+response = client.post("/api/auth/register", json={
+    "name": "Funcionário CI",
+    "email": email,
+    "password": password,
+})
+assert response.status_code in (200, 201), response.get_data(as_text=True)
+token = response.get_json()["token"]
+headers = {"Authorization": "Bearer " + token}
+
+workspace_response = client.post(
+    "/api/workspaces",
+    headers=headers,
+    json={"name": "Empresa Viagens CI"},
+)
+assert workspace_response.status_code == 201, workspace_response.get_data(as_text=True)
+workspace = workspace_response.get_json()["workspace"]
+workspace_id = workspace["id"]
+
+link = client.post("/api/inbox/whatsapp/link-code", headers=headers).get_json()
+assert link["success"] is True
+phone = "5511987654001"
+link_payload = {
+    "app": "DocWallet",
+    "timestamp": 1796160000000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "expense-link-1",
+        "source": phone,
+        "type": "text",
+        "payload": {"text": "VINCULAR " + link["code"]},
+        "sender": {"phone": phone, "name": "Funcionário CI"},
+    },
+}
+linked = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=expense-ci-webhook",
+    json=link_payload,
+)
+assert linked.status_code == 200
+
+expense_command = {
+    "app": "DocWallet",
+    "timestamp": 1796160001000,
+    "version": 2,
+    "type": "message",
+    "payload": {
+        "id": "expense-command-1",
+        "source": phone,
+        "type": "text",
+        "payload": {"text": "DESPESA"},
+        "sender": {"phone": phone, "name": "Funcionário CI"},
+    },
+}
+command_response = client.post(
+    "/api/inbox/whatsapp/gupshup/webhook?token=expense-ci-webhook",
+    json=expense_command,
+)
+assert command_response.status_code == 200
+
+with app.app_context():
+    user_id = db.session.execute(
+        db.text("SELECT id FROM users WHERE email = :email"),
+        {"email": email},
+    ).scalar_one()
+
+    flow = db.session.execute(db.text("""
+        SELECT state, workspace_id
+          FROM dw_whatsapp_flows
+         WHERE user_id = :u
+         ORDER BY updated_at DESC
+         LIMIT 1
+    """), {"u": user_id}).mappings().first()
+    assert flow is not None
+    assert flow["state"] == "capture"
+    assert flow["workspace_id"] == workspace_id
+
+    uploads = Path(os.environ["UPLOAD_DIR"]) / user_id
+    uploads.mkdir(parents=True, exist_ok=True)
+    receipt_path = uploads / "uber-ci.txt"
+    receipt_bytes = b"Comprovante de viagem"
+    receipt_path.write_bytes(receipt_bytes)
+
+    document = Document(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        name="comprovante-uber.txt",
+        original_filename="comprovante-uber.txt",
+        stored_filename="uber-ci.txt",
+        file_path=str(receipt_path),
+        file_type="text/plain",
+        file_size=len(receipt_bytes),
+        file_hash=hashlib.sha256(receipt_bytes).hexdigest(),
+        doc_type="other",
+        category="other",
+    )
+    db.session.add(document)
+    db.session.commit()
+
+    ingest = app.extensions.get("docwallet_expense_ingest")
+    assert ingest is not None
+    result = ingest(
+        document,
+        user_id,
+        "+" + phone,
+        caption="DESPESA | Uber 38,90 | viagem SP | motivo visita cliente",
+        provider="gupshup",
+        external_id="expense-media-1",
+    )
+    assert result["captured"] is True
+    assert result["amountCents"] == 3890
+    assert result["category"] == "transporte"
+    expense_id = result["expenseId"]
+
+    linked_doc = db.session.execute(db.text("""
+        SELECT metadata_json, context_status
+          FROM dw_workspace_documents
+         WHERE workspace_id = :w AND document_id = :d
+    """), {"w": workspace_id, "d": document.id}).mappings().first()
+    assert linked_doc is not None
+    assert linked_doc["context_status"] == "confirmed"
+    assert "whatsapp_expense" in (linked_doc["metadata_json"] or "")
+
+workspace_expenses = client.get(
+    f"/api/workspaces/{workspace_id}/expenses",
+    headers=headers,
+)
+assert workspace_expenses.status_code == 200, workspace_expenses.get_data(as_text=True)
+payload = workspace_expenses.get_json()
+assert payload["summary"]["count"] == 1
+assert payload["summary"]["totalCents"] == 3890
+assert payload["expenses"][0]["id"] == expense_id
+assert payload["expenses"][0]["tripLabel"] == "SP"
+assert payload["expenses"][0]["purpose"] == "visita cliente"
+
+approved = client.patch(
+    f"/api/workspaces/{workspace_id}/expenses/{expense_id}",
+    headers=headers,
+    json={"status": "approved"},
+)
+assert approved.status_code == 200, approved.get_data(as_text=True)
+assert approved.get_json()["expense"]["status"] == "approved"
+
+mine = client.get("/api/expenses/mine", headers=headers)
+assert mine.status_code == 200
+assert mine.get_json()["expenses"][0]["id"] == expense_id
+
+# Explicit privacy regression: once expense mode is closed, an ordinary personal
+# upload must NOT be shared with the company automatically.
+handler = app.extensions.get("docwallet_expense_handle_text")
+assert handler is not None
+with app.app_context():
+    handled = handler(user_id, "+" + phone, "SAIR", provider="gupshup")
+    assert handled is True
+
+    private_path = Path(os.environ["UPLOAD_DIR"]) / user_id / "private-ci.txt"
+    private_bytes = b"arquivo pessoal"
+    private_path.write_bytes(private_bytes)
+    private_doc = Document(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        name="pessoal.txt",
+        original_filename="pessoal.txt",
+        stored_filename="private-ci.txt",
+        file_path=str(private_path),
+        file_type="text/plain",
+        file_size=len(private_bytes),
+        file_hash=hashlib.sha256(private_bytes).hexdigest(),
+        doc_type="other",
+        category="other",
+    )
+    db.session.add(private_doc)
+    db.session.commit()
+    result = app.extensions["docwallet_expense_ingest"](
+        private_doc,
+        user_id,
+        "+" + phone,
+        caption="",
+        provider="gupshup",
+        external_id="private-media-1",
+    )
+    assert result is None
+    shared = db.session.execute(db.text("""
+        SELECT 1 FROM dw_workspace_documents
+         WHERE workspace_id = :w AND document_id = :d
+    """), {"w": workspace_id, "d": private_doc.id}).first()
+    assert shared is None
+
+routes = {rule.rule for rule in app.url_map.iter_rules()}
+for route in {
+    "/api/expenses/mine",
+    "/api/workspaces/<workspace_id>/expenses",
+    "/api/workspaces/<workspace_id>/expenses/<expense_id>",
+}:
+    assert route in routes, f"missing route: {route}"
+
+with app.app_context():
+    tables = {
+        row[0]
+        for row in db.session.execute(
+            db.text("SELECT name FROM sqlite_master WHERE type='table'")
+        ).all()
+    }
+
+for table in {"dw_whatsapp_flows", "dw_expense_submissions"}:
+    assert table in tables, f"missing table: {table}"
+
+print("DocWallet WhatsApp expense receipts smoke: OK")
