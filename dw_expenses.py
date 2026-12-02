@@ -747,6 +747,100 @@ def install_expenses(app, db, Document, auth_required, fail, log):
             "expenses": [expense_payload(row) for row in visible_rows],
         })
 
+    @app.get("/api/workspaces/<workspace_id>/expenses/report")
+    @auth_required
+    def workspace_expense_report(workspace_id):
+        # Read-only reporting; reuse the existing active membership boundary.
+        role = workspace_role(workspace_id, request.user.id)
+        if role not in {"owner", "admin", "manager", "member"}:
+            return fail("Workspace não encontrado ou sem acesso.", 404)
+
+        dimensions = {"trip": "trip_label", "costCenter": "cost_center", "category": "category"}
+        group_by = request.args.get("groupBy", "trip")
+        if group_by not in dimensions:
+            return fail("Agrupamento inválido.", 400)
+        dimension = dimensions[group_by]
+        params = {"w": workspace_id}
+        clauses = ["workspace_id = :w"]
+        if role == "member":
+            clauses.append("user_id = :u")
+            params["u"] = request.user.id
+
+        # Filters refer to the receipt date, not the upload date. Undated
+        # receipts remain visible in unfiltered reports.
+        dates = {}
+        for arg, operator in (("from", ">="), ("to", "<=")):
+            raw = request.args.get(arg)
+            if raw is not None:
+                try:
+                    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                        raise ValueError()
+                    dates[arg] = dt.date.fromisoformat(raw)
+                except ValueError:
+                    return fail("Data inválida; use AAAA-MM-DD.", 400)
+                param = "date_" + arg
+                clauses.append(f"expense_date {operator} :{param}")
+                params[param] = dates[arg]
+        if "from" in dates and "to" in dates and dates["from"] > dates["to"]:
+            return fail("Período inválido.", 400)
+
+        # Group the complete filtered dataset, not the first 250 receipts.
+        # Currencies are never added together. Missing amounts are counted,
+        # rather than represented as zero-value receipts.
+        where = " AND ".join(clauses)
+        metrics = """
+            COUNT(*) AS expense_count,
+            COUNT(amount_cents) AS known_count,
+            COALESCE(SUM(amount_cents), 0) AS known_cents,
+            SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+            COALESCE(SUM(CASE WHEN status = 'approved' THEN amount_cents ELSE 0 END), 0) AS approved_cents,
+            SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected_count,
+            COALESCE(SUM(CASE WHEN status = 'rejected' THEN amount_cents ELSE 0 END), 0) AS rejected_cents,
+            SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS review_count,
+            SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END) AS submitted_count
+        """
+        group_expr = f"NULLIF(TRIM({dimension}), '')"
+        groups = db.session.execute(text(f"""
+            SELECT {group_expr} AS group_label, currency, {metrics}
+              FROM dw_expense_submissions WHERE {where}
+             GROUP BY {group_expr}, currency
+             ORDER BY currency, group_label
+             LIMIT 251
+        """), params).mappings().all()
+        totals = db.session.execute(text(f"""
+            SELECT currency, {metrics}
+              FROM dw_expense_submissions WHERE {where}
+             GROUP BY currency ORDER BY currency
+        """), params).mappings().all()
+
+        def report_metrics(row):
+            return {
+                "currency": row["currency"],
+                "count": int(row["expense_count"]),
+                "knownAmountCount": int(row["known_count"]),
+                "missingAmountCount": int(row["expense_count"] - row["known_count"]),
+                "knownTotalCents": int(row["known_cents"]),
+                "approvedCount": int(row["approved_count"]),
+                "approvedTotalCents": int(row["approved_cents"]),
+                "rejectedCount": int(row["rejected_count"]),
+                "rejectedTotalCents": int(row["rejected_cents"]),
+                "needsReview": int(row["review_count"]),
+                "submitted": int(row["submitted_count"]),
+            }
+
+        return jsonify({
+            "success": True,
+            "role": role,
+            "scope": "own" if role == "member" else "workspace",
+            "groupBy": group_by,
+            "dateBasis": "expenseDate",
+            "from": dates["from"].isoformat() if "from" in dates else None,
+            "to": dates["to"].isoformat() if "to" in dates else None,
+            "groupsTruncated": len(groups) > 250,
+            "totalsByCurrency": [report_metrics(row) for row in totals],
+            "groups": [{"label": row["group_label"], **report_metrics(row)} for row in groups[:250]],
+        })
+
     @app.patch("/api/workspaces/<workspace_id>/expenses/<expense_id>")
     @auth_required
     def update_workspace_expense(workspace_id, expense_id):
