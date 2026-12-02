@@ -216,6 +216,37 @@ with app.app_context():
     """), {"w": workspace_id, "d": private_doc.id}).first()
     assert shared is None
 
+# OCR-enabled images stay reviewable; ambiguous totals must not become expenses
+# with invented values. Mock the subprocess output; the engine itself has a
+# separate synthetic real-OCR test. No external document provider is involved.
+from PIL import Image
+from unittest.mock import patch
+from types import SimpleNamespace
+
+with app.app_context(), patch.dict(os.environ, {"DOCUMENT_INTELLIGENCE_LOCAL_OCR": "true"}), patch("dw_local_ocr.shutil.which", return_value="/usr/bin/tesseract"):
+    assert handler(user_id, "+" + phone, "DESPESA", provider="gupshup") is True
+    for idx, ocr_text, expected in [
+        (1, "RECIBO TESTE\nSUBTOTAL R$ 20,00\nTOTAL A PAGAR R$ 19,90\nTROCO R$ 0,10", 1990),
+        (2, "RECIBO TESTE\nTOTAL R$ 10,00\nTOTAL GERAL R$ 12,00", None),
+    ]:
+        path = Path(os.environ["UPLOAD_DIR"]) / user_id / f"receipt-ocr-{idx}.png"
+        Image.new("RGB", (400, 160), "white").save(path)
+        data = path.read_bytes()
+        image_doc = Document(user_id=user_id, name=f"recibo-ocr-{idx}.png",
+            original_filename=path.name, stored_filename=path.name, file_path=str(path),
+            file_type="image/png", file_size=len(data), file_hash=hashlib.sha256(data).hexdigest(),
+            doc_type="other", category="other")
+        db.session.add(image_doc)
+        db.session.commit()
+        with patch("dw_local_ocr.subprocess.run", return_value=SimpleNamespace(stdout=ocr_text.encode("utf-8"))):
+            analysis = app.extensions["docwallet_analyze_document"](image_doc, user_id)
+        assert analysis.status == "needs_review"
+        result = app.extensions["docwallet_expense_ingest"](image_doc, user_id, "+" + phone, provider="gupshup", external_id=f"ocr-ci-{idx}")
+        assert result["captured"] is True
+        assert result["status"] == "needs_review"
+        assert result["amountCents"] == expected, result
+    assert handler(user_id, "+" + phone, "SAIR", provider="gupshup") is True
+
 routes = {rule.rule for rule in app.url_map.iter_rules()}
 for route in {
     "/api/expenses/mine",
