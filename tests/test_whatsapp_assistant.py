@@ -155,6 +155,48 @@ with app.app_context():
         {"email": email},
     ).scalar_one()
     assert assistant_handler(user_id, "+" + phone, "CONTRATO", provider="gupshup") is True
+
+    flow = db.session.execute(db.text("""
+        SELECT state, data_json
+          FROM dw_whatsapp_assistant_flows
+         WHERE user_id = :u
+         ORDER BY updated_at DESC
+         LIMIT 1
+    """), {"u": user_id}).mappings().first()
+    assert flow is not None
+    assert flow["state"] == "choose_type"
+
+    assert assistant_handler(user_id, "+" + phone, "CONTRACT_TYPE:prestacao_servicos", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Empresa Alpha Ltda", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "Cliente Beta Ltda", provider="gupshup") is True
+    assert assistant_handler(
+        user_id,
+        "+" + phone,
+        "Prestação de consultoria mensal por R$ 5.000 durante 12 meses.",
+        provider="gupshup",
+    ) is True
+
+    contract = db.session.execute(db.text("""
+        SELECT contract_type, title, party_a, party_b, description
+          FROM contracts
+         WHERE user_id = :u
+         ORDER BY created_at DESC
+         LIMIT 1
+    """), {"u": user_id}).mappings().first()
+    assert contract is not None
+    assert contract["contract_type"] == "prestacao_servicos"
+    assert contract["party_a"] == "Empresa Alpha Ltda"
+    assert contract["party_b"] == "Cliente Beta Ltda"
+    assert "consultoria mensal" in contract["description"]
+
+    flow_after = db.session.execute(db.text("""
+        SELECT 1
+          FROM dw_whatsapp_assistant_flows
+         WHERE user_id = :u
+         LIMIT 1
+    """), {"u": user_id}).first()
+    assert flow_after is None
+
     assert assistant_handler(user_id, "+" + phone, "ASSINATURAS", provider="gupshup") is True
     assert assistant_handler(user_id, "+" + phone, "BUSCAR", provider="gupshup") is True
 
