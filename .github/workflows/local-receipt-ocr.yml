@@ -1,0 +1,19 @@
+name: Local receipt OCR
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  synthetic-receipt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-por tesseract-ocr-eng fonts-dejavu-core
+      - run: python -m py_compile dw_local_ocr.py dw_intelligence.py dw_expenses.py
+      - run: python tests/test_local_ocr.py
+        env:
+          DW_REAL_OCR_TEST: "true"

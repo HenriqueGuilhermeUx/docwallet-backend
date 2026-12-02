@@ -17,6 +17,7 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
 
     from flask import jsonify, request
     from sqlalchemy import text
+    from dw_local_ocr import enabled as local_ocr_enabled, extract_image_text, explicit_brl_total, is_image
 
     ENABLED = os.environ.get("DOCUMENT_INTELLIGENCE_ENABLED", "true").lower() == "true"
     PROVIDER_NAME = os.environ.get("DOCUMENT_INTELLIGENCE_PROVIDER", "internal").lower().strip()
@@ -237,6 +238,8 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
         if not p.exists():
             return ""
         try:
+            if is_image(document):
+                return extract_image_text(p)
             if (document.file_type or "").startswith("text/") or p.suffix.lower() == ".txt":
                 return p.read_text(encoding="utf-8", errors="ignore")
             if p.suffix.lower() == ".pdf" or document.file_type == "application/pdf":
@@ -264,7 +267,7 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
             checks = [
                 ("NDA", ["nda", "confidencialidade", "non-disclosure"]),
                 ("CONTRACT", ["contrato", "contratante", "contratado", "vigência", "vigencia", "rescisão", "rescisao", "foro"]),
-                ("INVOICE", ["nota fiscal", "nfs-e", "nf-e", "fatura", "invoice"]),
+                ("INVOICE", ["nota fiscal", "cupom fiscal", "nfc-e", "nfce", "nfs-e", "nf-e", "fatura", "invoice"]),
                 ("RECEIPT", ["recibo", "recebi", "comprovante de pagamento"]),
                 ("IDENTITY", ["cpf", "rg", "cnh", "passaporte", "identidade"]),
                 ("CERTIFICATE", ["certificado", "certificate", "validade do certificado"]),
@@ -437,6 +440,28 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
             return DocStructProvider()
         return InternalAIProvider()
 
+    def extract_document(document, raw):
+        result = provider().extract(document, raw)
+        if is_image(document) and local_ocr_enabled():
+            metadata = result.setdefault("metadata", {})
+            metadata["localImageOcr"] = True
+            metadata["localImageOcrTextFound"] = bool(raw)
+            metadata["manualReviewRequired"] = True
+            # Only a clearly labeled unique total may be proposed for expenses.
+            # Do not promote a subtotal, change, tax or random number.
+            total = explicit_brl_total(raw) if result.get("documentType") in {"RECEIPT", "INVOICE"} else None
+            metadata["receiptTotalCandidate"] = total
+            if total:
+                result["amounts"] = [{
+                    "kind": "total_value", "label": "Total explícito (OCR; revisar)",
+                    "currency": "BRL", "value": total, "raw": total,
+                    "source": "Total rotulado na imagem", "confidence": 0.60,
+                }] + [a for a in result.get("amounts", []) if a.get("kind") != "total_value"]
+            else:
+                result["amounts"] = [a for a in result.get("amounts", []) if a.get("kind") != "total_value"]
+            result["summary"] = (result.get("summary") or "") + "\nExtração de imagem: confirme os dados no original."
+        return result
+
     def owned_doc(document_id):
         return Document.query.filter_by(id=document_id, user_id=request.user.id).first()
 
@@ -480,7 +505,7 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
     def store(document, user_id, result):
         DocumentIntelligence.query.filter_by(user_id=user_id, document_id=document.id, is_current=True).update({"is_current": False})
         version = ensure_version(document, user_id)
-        row = DocumentIntelligence(user_id=user_id, document_id=document.id, provider=result.get("metadata", {}).get("provider") or PROVIDER_NAME, document_type=result.get("documentType") or "OTHER", title=result.get("title") or document.name, issuer=result.get("issuer"), document_number=result.get("documentNumber"), issue_date=parse_date(result.get("issueDate") or ""), expiration_date=parse_date(result.get("expirationDate") or ""), summary=result.get("summary"), confidence=float(result.get("confidence") or 0), raw_text=(result.get("rawText") if STORE_RAW else compact(result.get("rawText") or "", 1000)), metadata_json=result.get("metadata") or {}, contract_data=result.get("contract") or {}, normalized_data={k: v for k, v in result.items() if k != "rawText"}, status=("ready" if float(result.get("confidence") or 0) >= 0.62 else "needs_review"), version_number=version.version_number, is_current=True)
+        row = DocumentIntelligence(user_id=user_id, document_id=document.id, provider=result.get("metadata", {}).get("provider") or PROVIDER_NAME, document_type=result.get("documentType") or "OTHER", title=result.get("title") or document.name, issuer=result.get("issuer"), document_number=result.get("documentNumber"), issue_date=parse_date(result.get("issueDate") or ""), expiration_date=parse_date(result.get("expirationDate") or ""), summary=result.get("summary"), confidence=float(result.get("confidence") or 0), raw_text=(result.get("rawText") if STORE_RAW else compact(result.get("rawText") or "", 1000)), metadata_json=result.get("metadata") or {}, contract_data=result.get("contract") or {}, normalized_data={k: v for k, v in result.items() if k != "rawText"}, status=("ready" if float(result.get("confidence") or 0) >= 0.62 and not (result.get("metadata") or {}).get("manualReviewRequired") else "needs_review"), version_number=version.version_number, is_current=True)
         db.session.add(row)
         db.session.flush()
         for p in result.get("parties", [])[:30]:
@@ -495,7 +520,8 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
         for o in (result.get("contract") or {}).get("obligations", [])[:40]:
             if (o.get("description") or "").strip():
                 db.session.add(DocumentObligation(user_id=user_id, document_id=document.id, intelligence_id=row.id, party=o.get("party"), description=o.get("description")[:1200], due_date=parse_date(o.get("dueDate") or ""), status=o.get("status") or "open", source_text=o.get("source"), confidence=float(o.get("confidence") or 0.65)))
-        regenerate_alerts(user_id, document.id, row.id, result)
+        if not (result.get("metadata") or {}).get("manualReviewRequired"):
+            regenerate_alerts(user_id, document.id, row.id, result)
         safe_audit("document.analyzed", user_id, "document", document.id, {"document_type": row.document_type, "confidence": row.confidence, "provider": row.provider})
         metric("documents_processed", user_id, 1, "document", document.id, {"provider": row.provider, "document_type": row.document_type})
         metric("ai_pages_processed", user_id, max(1, int((document.file_size or 1) / 4000)), "document", document.id, {"provider": row.provider})
@@ -542,7 +568,7 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
             raise RuntimeError("DocWallet Intelligence não está habilitado.")
         update_doc_state(document.id, user_id, "processing", "processing")
         raw = read_text(document)
-        result = provider().extract(document, raw)
+        result = extract_document(document, raw)
         row = store(document, user_id, result)
         update_doc_state(document.id, user_id, "ready" if row.status == "ready" else "needs_review", row.status)
         db.session.commit()
@@ -566,7 +592,7 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
         update_doc_state(document.id, request.user.id, "processing", "processing")
         raw = read_text(document)
         try:
-            result = provider().extract(document, raw)
+            result = extract_document(document, raw)
             row = store(document, request.user.id, result)
             update_doc_state(document.id, request.user.id, "ready" if row.status == "ready" else "needs_review", row.status)
             db.session.commit()
