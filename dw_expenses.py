@@ -16,6 +16,7 @@ def install_expenses(app, db, Document, auth_required, fail, log):
 
     from flask import jsonify, request
     from sqlalchemy import text
+    from dw_local_ocr import enabled as local_ocr_enabled, is_image
 
     FLOW_TTL_MINUTES = 30
 
@@ -287,7 +288,7 @@ def install_expenses(app, db, Document, auth_required, fail, log):
 
     def current_intelligence(document_id, user_id):
         return db.session.execute(text("""
-            SELECT document_type, issuer, issue_date, summary, confidence, normalized_data
+            SELECT document_type, issuer, issue_date, summary, confidence, normalized_data, metadata_json
               FROM document_intelligence
              WHERE document_id = :d AND user_id = :u AND is_current = TRUE
              ORDER BY created_at DESC
@@ -296,12 +297,14 @@ def install_expenses(app, db, Document, auth_required, fail, log):
 
     def intelligence_amount(document_id, user_id):
         return db.session.execute(text("""
-            SELECT value, currency, kind, label
-              FROM document_amount
-             WHERE document_id = :d AND user_id = :u
+            SELECT a.value, a.currency, a.kind, a.label
+              FROM document_amount a
+              JOIN document_intelligence i ON i.id = a.intelligence_id
+                AND i.document_id = a.document_id AND i.user_id = a.user_id
+             WHERE a.document_id = :d AND a.user_id = :u AND i.is_current = TRUE
              ORDER BY
-               CASE kind WHEN 'total_value' THEN 0 WHEN 'amount' THEN 1 ELSE 2 END,
-               created_at DESC
+               CASE a.kind WHEN 'total_value' THEN 0 WHEN 'amount' THEN 1 ELSE 2 END,
+               a.created_at DESC, a.id DESC
              LIMIT 1
         """), {"d": document_id, "u": user_id}).mappings().first()
 
@@ -327,7 +330,23 @@ def install_expenses(app, db, Document, auth_required, fail, log):
         intel_amount = intelligence_amount(document.id, user_id)
         caption_data = caption_fields(caption)
 
-        amount_cents = amount_to_cents(intel_amount["value"]) if intel_amount else None
+        image_ocr_mode = local_ocr_enabled() and is_image(document)
+        if image_ocr_mode:
+            meta = intel["metadata_json"] if intel else {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except (ValueError, TypeError):
+                    meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            # The OCR pipeline alone decides whether the total was explicit and unique.
+            # Never fall back to an OCR subtotal, tax, discount or change.
+            candidate = meta.get("receiptTotalCandidate") if meta.get("localImageOcr") else None
+            amount_cents = amount_to_cents(candidate)
+            intel_amount = None
+        else:
+            amount_cents = amount_to_cents(intel_amount["value"]) if intel_amount else None
         if not amount_cents:
             amount_cents = caption_data["amount_cents"]
 
@@ -342,7 +361,7 @@ def install_expenses(app, db, Document, auth_required, fail, log):
             for token in ["despesa", "gasto", "reembolso", "comprovante"]
         )
         status = "submitted" if amount_cents else "needs_review"
-        if not supported_type and not caption:
+        if image_ocr_mode or (not supported_type and not caption):
             status = "needs_review"
 
         row_id = str(uuid.uuid4())
