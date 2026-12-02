@@ -226,7 +226,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
                     {
                         "type": "text",
                         "title": "Buscar documentos",
-                        "description": "Abra sua Inbox e encontre arquivos",
+                        "description": "Encontre arquivos da sua Inbox pelo chat",
                         "postbackText": "MENU_BUSCAR",
                     },
                     {
@@ -515,6 +515,65 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
             "docwallet-pending-status",
         )
 
+    def search_query(body):
+        # Deliberately bounded command grammar: never treat arbitrary chat or a
+        # contract answer as a database search. Preserve the original accents.
+        raw = str(body or "").strip()
+        match = re.match(r"^(?:buscar|procurar|localizar)\s+(.+)$", raw, re.I | re.S)
+        if not match:
+            match = re.match(r"^(?:cad[eê]|onde est[aá])\s+(.+)$", raw, re.I | re.S)
+        if not match:
+            return None
+        return match.group(1).strip(" ?!\t\r\n")
+
+    def search_owned_documents(user_id, query):
+        # Mirrors /api/documents ownership. Never expand to coworkers' files,
+        # even for a manager. No raw text, storage path or public download URL.
+        if not user_id:
+            return []
+        words = re.findall(r"[\w-]+", str(query or "")[:160].lower(), flags=re.UNICODE)
+        stop = {"o", "a", "os", "as", "um", "uma", "de", "da", "do", "dos", "das", "meu", "minha", "documento", "documentos"}
+        terms = list(dict.fromkeys(w for w in words if len(w) >= 2 and w not in stop))[:6]
+        if not terms:
+            return []
+        params = {"u": user_id}
+        predicates = []
+        for i, term in enumerate(terms):
+            param = f"term{i}"
+            params[param] = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+            fields = ("d.name", "d.original_filename", "d.doc_type", "d.category")
+            direct = " OR ".join(f"LOWER(COALESCE({field}, '')) LIKE :{param} ESCAPE '!'" for field in fields)
+            intel = " OR ".join(f"LOWER(COALESCE(i.{field}, '')) LIKE :{param} ESCAPE '!'" for field in ("title", "issuer", "document_type"))
+            predicates.append(f"({direct} OR EXISTS (SELECT 1 FROM document_intelligence i WHERE i.document_id = d.id AND i.user_id = :u AND i.is_current = TRUE AND ({intel})))")
+        sql = """
+            SELECT d.name, d.doc_type, d.created_at
+              FROM documents d
+             WHERE d.user_id = :u AND
+        """ + " AND ".join(predicates) + " ORDER BY d.created_at DESC, d.id DESC LIMIT 6"
+        return db.session.execute(text(sql), params).mappings().all()
+
+    def send_document_search(phone, user_id, query):
+        try:
+            rows = search_owned_documents(user_id, query)
+        except Exception:
+            db.session.rollback()
+            send_text(phone, f"Não consegui consultar sua Inbox agora. Tente novamente ou acesse {PUBLIC_URL}.")
+            return True
+        if not rows:
+            body = f"Nenhum documento correspondente na sua Inbox pessoal. Tente outro nome, tipo ou emissor. Para arquivos compartilhados pela equipe, acesse {PUBLIC_URL}/equipe."
+        else:
+            bits = ["Encontrei na sua Inbox pessoal:"]
+            for idx, row in enumerate(rows[:5], 1):
+                name = re.sub(r"\s+", " ", str(row["name"] or "Documento"))[:120]
+                kind = re.sub(r"\s+", " ", str(row["doc_type"] or "documento"))[:40]
+                bits.append(f"{idx}. {name} — {kind}")
+            if len(rows) > 5:
+                bits.append("Há mais resultados. Refine a busca.")
+            bits.append(f"Abra {PUBLIC_URL} para visualizar ou baixar com segurança.")
+            body = "\n".join(bits)
+        send_quick_reply(phone, body, [("Nova busca", "MENU_BUSCAR"), ("Menu", "MENU")], "docwallet-search-results")
+        return True
+
     def handle_text(user_id, phone, body, provider="gupshup"):
         if provider != "gupshup":
             return False
@@ -566,6 +625,13 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
         if review_action and (not current_flow or current_flow["flow_type"] != "contract" or current_flow["state"] != "review"):
             send_text(phone, "Não há uma revisão de contrato ativa. Digite CONTRATO para começar ou conclua os dados solicitados.")
             return True
+        query = search_query(body) if key not in global_action_keys else None
+        if query is not None:
+            if current_flow and current_flow["flow_type"] == "contract":
+                send_text(phone, "Você está criando um contrato. Conclua a minuta ou digite CANCELAR antes de pesquisar documentos.")
+                return True
+            return send_document_search(phone, user_id, query)
+
         if current_flow and current_flow["flow_type"] == "contract" and key not in global_action_keys:
             if continue_contract_flow(user_id, phone, body, key, current_flow):
                 return True
@@ -603,7 +669,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
         if key in {"MENU_BUSCAR", "BUSCAR", "BUSCAR DOCUMENTO", "INBOX", "DOCUMENTOS"}:
             send_text(
                 phone,
-                f"Abra sua Inbox em {PUBLIC_URL}. Use a busca para localizar documentos; em empresas, organize também por pessoa, projeto ou missão.",
+                f"Digite BUSCAR seguido do nome, tipo ou emissor. Ex.: BUSCAR contrato Alpha. Também pode perguntar CADÊ O CONTRATO ALPHA? A busca consulta somente sua Inbox pessoal. Para arquivos de equipe, acesse {PUBLIC_URL}/equipe.",
                 preview=True,
             )
             return True
@@ -657,7 +723,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
                 {"command": "ASSINATURAS", "description": "Mostra assinaturas em aberto."},
                 {"command": "PENDENCIAS", "description": "Resumo de alertas e assinaturas pendentes."},
                 {"command": "EQUIPE", "description": "Abre a operação da empresa."},
-                {"command": "BUSCAR", "description": "Orienta a busca de documentos."},
+                {"command": "BUSCAR", "description": "Busque seus documentos por nome, tipo ou emissor. Ex.: BUSCAR contrato Alpha."},
             ],
             "links": {
                 "howTo": f"{PUBLIC_URL}/como-usar",
