@@ -41,7 +41,7 @@ assistant_snippet = """
 
 # BEGIN_DW_WHATSAPP_ASSISTANT_INSTALL
 from dw_whatsapp_assistant import install_whatsapp_assistant as _dw_install_whatsapp_assistant
-_dw_install_whatsapp_assistant(app, db, require_auth, error_response, audit)
+_dw_install_whatsapp_assistant(app, db, require_auth, error_response, audit, Contract, generate_contract_content)
 # END_DW_WHATSAPP_ASSISTANT_INSTALL
 """
 
