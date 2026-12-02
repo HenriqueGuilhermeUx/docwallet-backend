@@ -266,4 +266,56 @@ with app.app_context():
 for table in {"dw_whatsapp_flows", "dw_expense_submissions"}:
     assert table in tables, f"missing table: {table}"
 
+# Exact-file duplicates are scoped to the authorized workspace and are advisory.
+duplicate_member_email = "expense-duplicate-member-ci@example.com"
+reg = client.post("/api/auth/register", json={"name": "Membro duplicidade CI", "email": duplicate_member_email, "password": password})
+assert reg.status_code in (200, 201)
+duplicate_member_headers = {"Authorization": "Bearer " + reg.get_json()["token"]}
+reg_out = client.post("/api/auth/register", json={"name": "Externo duplicidade CI", "email": "expense-duplicate-outsider-ci@example.com", "password": password})
+assert reg_out.status_code in (200, 201)
+duplicate_out_headers = {"Authorization": "Bearer " + reg_out.get_json()["token"]}
+other_workspace = client.post("/api/workspaces", headers=duplicate_out_headers, json={"name": "Outra empresa CI"})
+assert other_workspace.status_code == 201
+other_workspace_id = other_workspace.get_json()["workspace"]["id"]
+same_hash = hashlib.sha256(b"synthetic-duplicate-test-receipt").hexdigest()
+with app.app_context():
+    dup_member_id = db.session.execute(db.text("SELECT id FROM users WHERE email = :e"), {"e": duplicate_member_email}).scalar_one()
+    dup_out_id = db.session.execute(db.text("SELECT id FROM users WHERE email = :e"), {"e": "expense-duplicate-outsider-ci@example.com"}).scalar_one()
+    db.session.execute(db.text("INSERT INTO dw_workspace_members (workspace_id,user_id,role,status,created_at) VALUES (:w,:u,'member','active',CURRENT_TIMESTAMP)"), {"w": workspace_id, "u": dup_member_id})
+    duplicate_ids = []
+    for owner, workspace, name, capture in [
+        (user_id, workspace_id, "Duplicado A", True),
+        (dup_member_id, workspace_id, "Duplicado B", True),
+        (dup_out_id, other_workspace_id, "Outra empresa confidencial", True),
+        (user_id, workspace_id, "Inbox pessoal confidencial", False),
+    ]:
+        doc = Document(user_id=owner, name=name, original_filename="dup.txt", stored_filename=uuid.uuid4().hex + ".txt",
+            file_path="/tmp/synthetic-duplicate-only", file_type="text/plain", file_hash=same_hash, file_size=0)
+        db.session.add(doc)
+        db.session.flush()
+        if capture:
+            receipt_id = str(uuid.uuid4())
+            db.session.execute(db.text("""
+                INSERT INTO dw_expense_submissions (id,workspace_id,user_id,document_id,source,status,amount_cents,currency,created_at,updated_at)
+                VALUES (:id,:w,:u,:d,'synthetic_ci','submitted',1000,'BRL',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+            """), {"id": receipt_id, "w": workspace, "u": owner, "d": doc.id})
+            if workspace == workspace_id:
+                duplicate_ids.append(receipt_id)
+    db.session.commit()
+
+duplicate_path = f"/api/workspaces/{workspace_id}/expenses/duplicates"
+dup_response = client.get(duplicate_path, headers=headers)
+assert dup_response.status_code == 200, dup_response.get_data(as_text=True)
+dup_payload = dup_response.get_json()
+assert dup_payload["reviewRequired"] is True
+matched = next(g for g in dup_payload["groups"] if {r["expenseId"] for r in g["receipts"]} == set(duplicate_ids))
+assert matched["matchCount"] == 2
+assert all(r["status"] == "submitted" for r in matched["receipts"])
+assert same_hash not in dup_response.get_data(as_text=True)
+assert "confidencial" not in dup_response.get_data(as_text=True)
+assert client.get(duplicate_path, headers=duplicate_member_headers).status_code == 403
+assert client.get(duplicate_path, headers=duplicate_out_headers).status_code == 404
+assert client.get(duplicate_path).status_code == 401
+assert not client.get(f"/api/workspaces/{other_workspace_id}/expenses/duplicates", headers=duplicate_out_headers).get_json()["groups"]
+
 print("DocWallet WhatsApp expense receipts smoke: OK")
