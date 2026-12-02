@@ -228,4 +228,45 @@ with app.app_context():
     assert assistant_handler(user_id, "+" + phone, "ASSINATURAS", provider="gupshup") is True
     assert assistant_handler(user_id, "+" + phone, "BUSCAR", provider="gupshup") is True
 
+# Outbound messages are mocked; no actual provider calls or real users.
+from app import Document
+from unittest.mock import patch
+from urllib.parse import parse_qs
+from unittest.mock import MagicMock
+
+other = client.post("/api/auth/register", json={"name": "Other CI", "email": "assistant-other@example.com", "password": password})
+assert other.status_code in (200, 201)
+with app.app_context():
+    other_id = db.session.execute(db.text("SELECT id FROM users WHERE email = :e"), {"e": "assistant-other@example.com"}).scalar_one()
+    for owner, name, filename in [(user_id, "Contrato Alpha pessoal", "alpha.pdf"), (other_id, "Contrato Alpha confidencial", "secret.pdf")]:
+        db.session.add(Document(user_id=owner, name=name, original_filename=filename,
+            stored_filename=filename, file_path="/tmp/synthetic-test-only", file_hash="a" * 64,
+            doc_type="contract", category="other", file_size=0))
+    db.session.commit()
+    sent = []
+    def mock_urlopen(req, **kwargs):
+        sent.append(json.loads(parse_qs(req.data.decode("utf-8"))["message"][0]))
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{}'
+        return response
+    with patch.dict(os.environ, {"GUPSHUP_API_KEY": "synthetic-not-a-real-key"}), patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        assert assistant_handler(user_id, "+" + phone, "BUSCAR contrato Alpha", provider="gupshup") is True
+        assert "Contrato Alpha pessoal" in str(sent[-1])
+        assert "confidencial" not in str(sent[-1])
+        assert "secret.pdf" not in str(sent[-1])
+        assert "synthetic-test-only" not in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "Cadê o contrato Alpha?", provider="gupshup") is True
+        assert "Contrato Alpha pessoal" in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "BUSCAR confidencial", provider="gupshup") is True
+        assert "Nenhum documento" in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "BUSCAR %%%", provider="gupshup") is True
+        assert "Nenhum documento" in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "CONTRATO", provider="gupshup") is True
+        assert assistant_handler(user_id, "+" + phone, "BUSCAR contrato Alpha", provider="gupshup") is True
+        assert "Conclua a minuta" in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "CANCELAR", provider="gupshup") is True
+        count = len(sent)
+        assert assistant_handler(None, "+" + phone, "BUSCAR contrato Alpha", provider="gupshup") is False
+        assert len(sent) == count
+
 print("DocWallet WhatsApp assistant smoke: OK")
