@@ -339,18 +339,30 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
         send_contract_type_menu(phone)
         return True
 
-    def create_contract_from_flow(user_id, flow, description):
+    def create_contract_from_flow(user_id, phone, flow):
         if not Contract or not generate_contract_content:
             raise RuntimeError("Serviço de contratos indisponível.")
         data = flow_data(flow)
         contract_type = data.get("contract_type") or "prestacao_servicos"
         party_a = str(data.get("party_a") or "").strip()
         party_b = str(data.get("party_b") or "").strip()
-        description = str(description or "").strip()
+        description = str(data.get("description") or "").strip()
         if not party_a or not party_b or not description:
             raise RuntimeError("Dados insuficientes para criar o contrato.")
 
         title, content = generate_contract_content(contract_type, party_a, party_b, description)
+        # Claim the exact reviewed draft in the same transaction as the insert.
+        # A replay or concurrent confirmation must not create another contract.
+        claimed = db.session.execute(text("""
+            DELETE FROM dw_whatsapp_assistant_flows
+             WHERE id = :id AND user_id = :u AND phone_e164 = :phone
+               AND flow_type = 'contract' AND state = 'review'
+               AND data_json = :data AND expires_at > :now
+        """), {"id": flow["id"], "u": user_id, "phone": normalize_phone(phone),
+               "data": flow["data_json"], "now": now()})
+        if claimed.rowcount != 1:
+            db.session.rollback()
+            return None
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         contract = Contract(
             user_id=user_id,
@@ -384,6 +396,10 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
             raw = str(body or "").strip()
             selected = raw.split(":", 1)[1] if raw.upper().startswith("CONTRACT_TYPE:") and ":" in raw else ""
             valid = {item[0] for item in CONTRACT_TYPES}
+            if selected not in valid:
+                typed = {command_key(item[0].replace("_", " ")): item[0] for item in CONTRACT_TYPES}
+                typed.update({command_key(item[1]): item[0] for item in CONTRACT_TYPES})
+                selected = typed.get(key, "")
             if selected not in valid:
                 send_contract_type_menu(phone)
                 return True
@@ -420,9 +436,36 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
             if len(value) < 8:
                 send_text(phone, "Descreva um pouco melhor o objeto/condições do contrato.")
                 return True
+            data["description"] = value[:4000]
+            set_assistant_flow(user_id, phone, "contract", "review", data)
+            # Keep the complete conditions in the persisted draft. Send the full
+            # review as text (split to fit WhatsApp limits), then the action buttons.
+            title = next((item[1] for item in CONTRACT_TYPES if item[0] == data["contract_type"]), "Contrato")
+            review = f"Confira os dados da minuta:\nModelo: {title}\nParte A: {data['party_a']}\nParte B: {data['party_b']}\nCondições:\n{data['description']}"
+            delivered = True
+            for offset in range(0, len(review), 3500):
+                delivered = send_text(phone, review[offset:offset + 3500]) and delivered
+            if delivered:
+                send_quick_reply(phone,
+                    "Confira os dados acima. Confirmar cria uma minuta, sem assinar ou enviar a terceiros. Revise o contrato completo no site antes de enviar.",
+                    [("Confirmar minuta", "CONTRACT_CONFIRM"), ("Editar condições", "CONTRACT_EDIT"), ("Cancelar", "CANCELAR")],
+                    "docwallet-contract-review")
+            return True
+
+        if state == "review":
+            if key in {"CONTRACT_EDIT", "EDITAR CONDICOES"}:
+                data.pop("description", None)
+                set_assistant_flow(user_id, phone, "contract", "description", data)
+                send_text(phone, "Envie novamente as condições completas do contrato. Para trocar as partes ou o modelo, digite CANCELAR e comece outro contrato.")
+                return True
+            if key not in {"CONTRACT_CONFIRM", "CONFIRMAR MINUTA"}:
+                send_text(phone, "Digite CONFIRMAR MINUTA para criar o rascunho, EDITAR CONDIÇÕES para alterar as condições ou CANCELAR para sair.")
+                return True
             try:
-                contract = create_contract_from_flow(user_id, flow, value[:4000])
-                clear_assistant_flow(user_id, phone)
+                contract = create_contract_from_flow(user_id, phone, flow)
+                if contract is None:
+                    send_text(phone, "Essa revisão já foi concluída, alterada ou expirou. Digite CONTRATO para começar novamente.")
+                    return True
                 send_quick_reply(
                     phone,
                     f"Contrato criado ✅\n{contract.title}\nParte A: {contract.party_a}\nParte B: {contract.party_b}\n\nRevise em {PUBLIC_URL}/modelos e, quando estiver pronto, siga para assinatura.",
@@ -435,7 +478,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
                 )
             except Exception as exc:
                 db.session.rollback()
-                send_text(phone, f"Não consegui criar o contrato agora: {str(exc)[:180]}")
+                send_text(phone, "Não consegui criar a minuta agora. Confira seus contratos no site antes de tentar novamente.")
             return True
 
         return False
@@ -517,6 +560,10 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
         if current_flow and current_flow["flow_type"] == "contract" and key not in global_action_keys:
             if continue_contract_flow(user_id, phone, body, key, current_flow):
                 return True
+
+        if key in {"CONTRACT_CONFIRM", "CONFIRMAR MINUTA", "CONTRACT_EDIT", "EDITAR CONDICOES"}:
+            send_text(phone, "Não há uma revisão de contrato ativa. Digite CONTRATO para começar.")
+            return True
 
         if key in {"MENU_DOCUMENTO", "DOCUMENTO", "ENVIAR DOCUMENTO", "UPLOAD"}:
             send_document_help(phone)
@@ -601,7 +648,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
                 {"command": "DESPESA", "description": "Inicia envio de comprovantes para a empresa."},
                 {"command": "DESPESAS", "description": "Mostra despesas recentes do usuário."},
                 {"command": "DOCUMENTO", "description": "Explica como enviar PDF ou foto para a Inbox."},
-                {"command": "CONTRATO", "description": "Abre o fluxo de criação de contratos."},
+                {"command": "CONTRATO", "description": "Cria uma minuta após revisar e confirmar os dados; não envia nem assina automaticamente."},
                 {"command": "ASSINATURAS", "description": "Mostra assinaturas em aberto."},
                 {"command": "PENDENCIAS", "description": "Resumo de alertas e assinaturas pendentes."},
                 {"command": "EQUIPE", "description": "Abre a operação da empresa."},
