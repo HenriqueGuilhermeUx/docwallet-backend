@@ -782,19 +782,32 @@ def install_growth(app, db, Document, auth_required, fail, log):
         if existing:
             return "", 200
 
-        if message_type == "text":
-            text_body = str((message.get("payload") or {}).get("text") or "").strip()
-            match = re.fullmatch(r"(?i)\s*VINCULAR\s+([A-Z0-9]{6,12})\s*", text_body)
+        if message_type in {"text", "list_reply", "button_reply"}:
+            interactive_payload = message.get("payload") or {}
+            if message_type == "text":
+                text_body = str(interactive_payload.get("text") or "").strip()
+            else:
+                text_body = str(
+                    interactive_payload.get("postbackText")
+                    or interactive_payload.get("id")
+                    or interactive_payload.get("reply")
+                    or interactive_payload.get("title")
+                    or ""
+                ).strip()
+
+            match = re.fullmatch(r"(?i)\s*VINCULAR\s+([A-Z0-9]{6,12})\s*", text_body) if message_type == "text" else None
             linked_user = consume_link_code(phone, match.group(1)) if match else None
             current_user = linked_user or linked_user_for_phone(phone)
             command = "link" if match else "other"
             status = "linked" if linked_user else "ignored_text"
 
+            handled = False
             if not match and current_user:
                 expense_handler = app.extensions.get("docwallet_expense_handle_text")
                 if expense_handler:
                     try:
-                        if expense_handler(current_user, phone, text_body, provider="gupshup"):
+                        handled = bool(expense_handler(current_user, phone, text_body, provider="gupshup"))
+                        if handled:
                             command = "expense"
                             status = "expense_command"
                     except Exception as exc:
@@ -804,15 +817,39 @@ def install_growth(app, db, Document, auth_required, fail, log):
                             "error": str(exc)[:300],
                         })
 
+            if not match and not handled:
+                assistant_handler = app.extensions.get("docwallet_whatsapp_assistant_text")
+                if assistant_handler:
+                    try:
+                        handled = bool(assistant_handler(current_user, phone, text_body, provider="gupshup"))
+                        if handled:
+                            command = "assistant"
+                            status = "assistant_command"
+                    except Exception as exc:
+                        db.session.rollback()
+                        log("whatsapp.assistant_text_failed", current_user, "inbound_event", external_id, {
+                            "provider": "gupshup",
+                            "error": str(exc)[:300],
+                        })
+
             record_inbound(
                 external_id,
                 phone,
                 current_user,
-                "text",
+                message_type,
                 status,
-                metadata={"command": command},
+                metadata={"command": command, "text": text_body[:120] if text_body else None},
                 provider="gupshup",
             )
+
+            if linked_user:
+                assistant_handler = app.extensions.get("docwallet_whatsapp_assistant_text")
+                if assistant_handler:
+                    try:
+                        assistant_handler(linked_user, phone, "MENU", provider="gupshup")
+                    except Exception:
+                        db.session.rollback()
+
             return "", 200
 
         normalized_type = "document" if message_type == "file" else message_type
@@ -837,11 +874,18 @@ def install_growth(app, db, Document, auth_required, fail, log):
                 "unlinked_phone",
                 provider="gupshup",
             )
+            unlinked_handler = app.extensions.get("docwallet_whatsapp_assistant_unlinked")
+            if unlinked_handler:
+                try:
+                    unlinked_handler(phone)
+                except Exception:
+                    db.session.rollback()
             return "", 200
 
         record_inbound(external_id, phone, user_id, normalized_type, "processing", provider="gupshup")
         try:
             document, metadata = import_gupshup_media_message(message, user_id)
+            expense_metadata = None
             expense_ingest = app.extensions.get("docwallet_expense_ingest")
             if expense_ingest:
                 caption = str((message.get("payload") or {}).get("caption") or "").strip()
@@ -863,6 +907,19 @@ def install_growth(app, db, Document, auth_required, fail, log):
                         "provider": "gupshup",
                         "error": str(exc)[:300],
                     })
+
+            if expense_metadata is None:
+                assistant_media = app.extensions.get("docwallet_whatsapp_assistant_media")
+                if assistant_media:
+                    try:
+                        assistant_media(document, user_id, phone, provider="gupshup", expense_result=None)
+                    except Exception as exc:
+                        db.session.rollback()
+                        log("whatsapp.assistant_media_failed", user_id, "document", document.id, {
+                            "provider": "gupshup",
+                            "error": str(exc)[:300],
+                        })
+
             update_inbound(external_id, "imported", document.id, metadata, provider="gupshup")
         except Exception as exc:
             update_inbound(external_id, "failed", metadata={"error": str(exc)[:500]}, provider="gupshup")
