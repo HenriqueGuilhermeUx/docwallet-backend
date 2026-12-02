@@ -437,6 +437,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
                 send_text(phone, "Descreva um pouco melhor o objeto/condições do contrato.")
                 return True
             data["description"] = value[:4000]
+            data["review_nonce"] = uuid.uuid4().hex.upper()
             set_assistant_flow(user_id, phone, "contract", "review", data)
             # Keep the complete conditions in the persisted draft. Send the full
             # review as text (split to fit WhatsApp limits), then the action buttons.
@@ -448,17 +449,21 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
             if delivered:
                 send_quick_reply(phone,
                     "Confira os dados acima. Confirmar cria uma minuta, sem assinar ou enviar a terceiros. Revise o contrato completo no site antes de enviar.",
-                    [("Confirmar minuta", "CONTRACT_CONFIRM"), ("Editar condições", "CONTRACT_EDIT"), ("Cancelar", "CANCELAR")],
+                    [("Confirmar minuta", "CONTRACT_CONFIRM:" + data["review_nonce"]), ("Editar condições", "CONTRACT_EDIT:" + data["review_nonce"]), ("Cancelar", "CANCELAR")],
                     "docwallet-contract-review")
             return True
 
         if state == "review":
-            if key in {"CONTRACT_EDIT", "EDITAR CONDICOES"}:
+            nonce = data.get("review_nonce", "")
+            if key.startswith(("CONTRACT_CONFIRM:", "CONTRACT_EDIT:")) and (not nonce or key.split(":", 1)[1] != nonce):
+                send_text(phone, "Este botão pertence a uma revisão anterior. Use a revisão mais recente.")
+                return True
+            if key in {"CONTRACT_EDIT", "EDITAR CONDICOES", "CONTRACT_EDIT:" + nonce}:
                 data.pop("description", None)
                 set_assistant_flow(user_id, phone, "contract", "description", data)
                 send_text(phone, "Envie novamente as condições completas do contrato. Para trocar as partes ou o modelo, digite CANCELAR e comece outro contrato.")
                 return True
-            if key not in {"CONTRACT_CONFIRM", "CONFIRMAR MINUTA"}:
+            if key not in {"CONTRACT_CONFIRM", "CONFIRMAR MINUTA", "CONTRACT_CONFIRM:" + nonce}:
                 send_text(phone, "Digite CONFIRMAR MINUTA para criar o rascunho, EDITAR CONDIÇÕES para alterar as condições ou CANCELAR para sair.")
                 return True
             try:
@@ -557,13 +562,13 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
             "MEUS GASTOS", "MINHAS DESPESAS", "DESPESAS", "MEUS REEMBOLSOS",
         }
         current_flow = assistant_flow(user_id, phone)
+        review_action = key in {"CONTRACT_CONFIRM", "CONFIRMAR MINUTA", "CONTRACT_EDIT", "EDITAR CONDICOES"} or key.startswith(("CONTRACT_CONFIRM:", "CONTRACT_EDIT:"))
+        if review_action and (not current_flow or current_flow["flow_type"] != "contract" or current_flow["state"] != "review"):
+            send_text(phone, "Não há uma revisão de contrato ativa. Digite CONTRATO para começar ou conclua os dados solicitados.")
+            return True
         if current_flow and current_flow["flow_type"] == "contract" and key not in global_action_keys:
             if continue_contract_flow(user_id, phone, body, key, current_flow):
                 return True
-
-        if key in {"CONTRACT_CONFIRM", "CONFIRMAR MINUTA", "CONTRACT_EDIT", "EDITAR CONDICOES"}:
-            send_text(phone, "Não há uma revisão de contrato ativa. Digite CONTRATO para começar.")
-            return True
 
         if key in {"MENU_DOCUMENTO", "DOCUMENTO", "ENVIAR DOCUMENTO", "UPLOAD"}:
             send_document_help(phone)
