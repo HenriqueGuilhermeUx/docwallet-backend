@@ -361,10 +361,25 @@ def install_signature_delivery(app, db, auth_required, fail, log):
         sign_url = f"{_public_url()}/sign/{party['code']}"
         if channel == 'whatsapp':
             phone = _clean_phone(body.get('phone') or party.get('phone'))
-            if not phone:
-                return fail('Informe o WhatsApp do destinatário.', 400)
-
             message = f"Olá, {party['name']}. Você recebeu o documento \"{party['title']}\" para assinar eletronicamente no DocWallet: {sign_url}"
+            if not phone:
+                share_url = _share_url('', message)
+                _add_event(request_id, party_id, 'delivery.whatsapp.prepared', {
+                    'channel': 'whatsapp',
+                    'mode': 'share_link',
+                    'target_provided': False,
+                    'target_last4': None,
+                    'reminder': reminder,
+                    'prepared_at': dt.datetime.utcnow().isoformat() + 'Z',
+                })
+                return jsonify({
+                    'success': True,
+                    'channel': 'whatsapp',
+                    'mode': 'share_link',
+                    'url': share_url,
+                    'signUrl': sign_url,
+                })
+
             config = _gupshup_config()
             if _gupshup_ready(config):
                 try:
@@ -475,10 +490,26 @@ def install_signature_delivery(app, db, auth_required, fail, log):
             return fail('O PDF final só pode ser enviado a uma parte que concluiu a assinatura.', 409)
 
         phone = _clean_phone(body.get('phone') or party.get('phone'))
-        if not phone:
-            return fail('Informe o WhatsApp do destinatário.', 400)
-
         pdf_url = _signed_pdf_url(request_id, party_id, party['user_id'])
+        if not phone:
+            share_url = _share_url(
+                '',
+                f"Olá, {party['name']}. O documento \"{party['title']}\" foi concluído no DocWallet. PDF final: {pdf_url}",
+            )
+            _add_event(request_id, party_id, 'delivery.whatsapp.final.prepared', {
+                'channel': 'whatsapp',
+                'mode': 'share_link',
+                'target_provided': False,
+                'target_last4': None,
+                'prepared_at': dt.datetime.utcnow().isoformat() + 'Z',
+            })
+            return jsonify({
+                'success': True,
+                'channel': 'whatsapp',
+                'mode': 'share_link',
+                'url': share_url,
+            })
+
         config = _gupshup_config()
         if _gupshup_ready(config):
             try:
