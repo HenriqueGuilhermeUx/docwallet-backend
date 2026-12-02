@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -180,11 +181,15 @@ with app.app_context():
     assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 0
     review = db.session.execute(db.text("SELECT state FROM dw_whatsapp_assistant_flows WHERE user_id = :u"), {"u": user_id}).scalar_one()
     assert review == "review"
+    old_nonce = json.loads(db.session.execute(db.text("SELECT data_json FROM dw_whatsapp_assistant_flows WHERE user_id = :u"), {"u": user_id}).scalar_one())["review_nonce"]
     assert assistant_handler(user_id, "+" + phone, "EDITAR CONDIÇÕES", provider="gupshup") is True
     assert assistant_handler(user_id, "+" + phone, "Prestação de consultoria mensal por R$ 4.500 durante 6 meses.", provider="gupshup") is True
     assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 0
-    assert assistant_handler(user_id, "+" + phone, "CONFIRMAR MINUTA", provider="gupshup") is True
-    assert assistant_handler(user_id, "+" + phone, "CONFIRMAR MINUTA", provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "CONTRACT_CONFIRM:" + old_nonce, provider="gupshup") is True
+    assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 0
+    new_nonce = json.loads(db.session.execute(db.text("SELECT data_json FROM dw_whatsapp_assistant_flows WHERE user_id = :u"), {"u": user_id}).scalar_one())["review_nonce"]
+    assert assistant_handler(user_id, "+" + phone, "CONTRACT_CONFIRM:" + new_nonce, provider="gupshup") is True
+    assert assistant_handler(user_id, "+" + phone, "CONTRACT_CONFIRM:" + new_nonce, provider="gupshup") is True
     assert db.session.execute(db.text("SELECT COUNT(*) FROM contracts WHERE user_id = :u"), {"u": user_id}).scalar() == 1
 
     contract = db.session.execute(db.text("""
