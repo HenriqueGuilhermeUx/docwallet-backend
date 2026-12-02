@@ -1,10 +1,12 @@
-def install_whatsapp_assistant(app, db, auth_required, fail, log):
+def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None, generate_contract_content=None):
     """Conversational WhatsApp UX for DocWallet.
 
     Keeps WhatsApp as an operational front door while preserving the existing
     Inbox, expense, signature and workspace ownership rules.
     """
 
+    import datetime as dt
+    import hashlib
     import json
     import os
     import re
@@ -17,6 +19,16 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log):
     from sqlalchemy import text
 
     PUBLIC_URL = (os.environ.get("DOCWALLET_PUBLIC_URL") or "https://trydocwallet.com").rstrip("/")
+    CONTRACT_TYPES = [
+        ("prestacao_servicos", "Prestação serviços", "Serviços entre contratante e contratado"),
+        ("compra_venda", "Compra e venda", "Compra e venda de bem ou direito"),
+        ("locacao_comercial", "Locação comercial", "Locação de imóvel para uso comercial"),
+        ("emprestimo_p2p", "Empréstimo", "Empréstimo entre partes"),
+        ("confissao_divida", "Confissão dívida", "Reconhecimento e pagamento de dívida"),
+        ("nda", "NDA", "Acordo de confidencialidade"),
+        ("parceria_empresarial", "Parceria", "Parceria entre empresas ou profissionais"),
+        ("cessao_direitos", "Cessão direitos", "Transferência de direitos"),
+    ]
 
     def normalize_phone(value):
         digits = re.sub(r"\D+", "", str(value or ""))
@@ -25,6 +37,81 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log):
         if len(digits) in (10, 11):
             digits = "55" + digits
         return digits
+
+    def now():
+        return dt.datetime.utcnow()
+
+    def assistant_flow(user_id, phone):
+        try:
+            return db.session.execute(text("""
+                SELECT id, flow_type, state, data_json, expires_at
+                  FROM dw_whatsapp_assistant_flows
+                 WHERE user_id = :u
+                   AND phone_e164 = :phone
+                   AND expires_at > :now
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+            """), {"u": user_id, "phone": normalize_phone(phone), "now": now()}).mappings().first()
+        except Exception:
+            db.session.rollback()
+            return None
+
+    def set_assistant_flow(user_id, phone, flow_type, state, data):
+        phone_digits = normalize_phone(phone)
+        current = assistant_flow(user_id, phone)
+        expires = now() + dt.timedelta(minutes=30)
+        payload = json.dumps(data or {}, ensure_ascii=False)
+        if current:
+            db.session.execute(text("""
+                UPDATE dw_whatsapp_assistant_flows
+                   SET flow_type = :flow_type,
+                       state = :state,
+                       data_json = :data,
+                       expires_at = :expires,
+                       updated_at = :updated
+                 WHERE id = :id
+            """), {
+                "flow_type": flow_type,
+                "state": state,
+                "data": payload,
+                "expires": expires,
+                "updated": now(),
+                "id": current["id"],
+            })
+        else:
+            db.session.execute(text("""
+                INSERT INTO dw_whatsapp_assistant_flows (
+                    id, user_id, phone_e164, flow_type, state, data_json,
+                    expires_at, created_at, updated_at
+                ) VALUES (
+                    :id, :u, :phone, :flow_type, :state, :data,
+                    :expires, :created, :updated
+                )
+            """), {
+                "id": str(uuid.uuid4()),
+                "u": user_id,
+                "phone": phone_digits,
+                "flow_type": flow_type,
+                "state": state,
+                "data": payload,
+                "expires": expires,
+                "created": now(),
+                "updated": now(),
+            })
+        db.session.commit()
+
+    def clear_assistant_flow(user_id, phone):
+        db.session.execute(text("""
+            DELETE FROM dw_whatsapp_assistant_flows
+             WHERE user_id = :u AND phone_e164 = :phone
+        """), {"u": user_id, "phone": normalize_phone(phone)})
+        db.session.commit()
+
+    def flow_data(row):
+        try:
+            return json.loads((row or {}).get("data_json") or "{}")
+        except Exception:
+            return {}
 
     def command_key(value):
         raw = str(value or "").strip().upper()
@@ -225,17 +312,133 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log):
             "docwallet-document-help",
         )
 
-    def send_contract_help(phone):
-        return send_quick_reply(
-            phone,
-            f"Para criar contrato, abra {PUBLIC_URL}/modelos. Escolha o modelo, informe as partes, revise e depois envie para assinatura.",
-            [
-                ("Assinaturas", "MENU_ASSINAR"),
-                ("Como usar", "MENU_AJUDA"),
-                ("Menu", "MENU"),
-            ],
-            "docwallet-contract-help",
+    def send_contract_type_menu(phone):
+        options = []
+        for contract_type, title, description in CONTRACT_TYPES:
+            options.append({
+                "type": "text",
+                "title": title[:24],
+                "description": description[:72],
+                "postbackText": f"CONTRACT_TYPE:{contract_type}",
+            })
+        return send_message(phone, {
+            "type": "list",
+            "title": "Criar contrato",
+            "body": "Escolha o tipo de contrato. Depois vou pedir as duas partes e o objeto/descrição.",
+            "footer": "Envie CANCELAR a qualquer momento",
+            "msgid": "docwallet-contract-type",
+            "globalButtons": [{"type": "text", "title": "Escolher modelo"}],
+            "items": [{"title": "Modelos", "options": options}],
+        })
+
+    def start_contract_flow(user_id, phone):
+        if not Contract or not generate_contract_content:
+            send_text(phone, f"Abra {PUBLIC_URL}/modelos para criar seu contrato.", preview=True)
+            return True
+        set_assistant_flow(user_id, phone, "contract", "choose_type", {})
+        send_contract_type_menu(phone)
+        return True
+
+    def create_contract_from_flow(user_id, flow, description):
+        if not Contract or not generate_contract_content:
+            raise RuntimeError("Serviço de contratos indisponível.")
+        data = flow_data(flow)
+        contract_type = data.get("contract_type") or "prestacao_servicos"
+        party_a = str(data.get("party_a") or "").strip()
+        party_b = str(data.get("party_b") or "").strip()
+        description = str(description or "").strip()
+        if not party_a or not party_b or not description:
+            raise RuntimeError("Dados insuficientes para criar o contrato.")
+
+        title, content = generate_contract_content(contract_type, party_a, party_b, description)
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        contract = Contract(
+            user_id=user_id,
+            contract_type=contract_type,
+            title=title,
+            party_a=party_a,
+            party_b=party_b,
+            description=description,
+            content=content,
+            content_hash=content_hash,
         )
+        db.session.add(contract)
+        db.session.commit()
+        try:
+            log("contract.create.whatsapp", user_id, "contract", contract.id, {
+                "contract_type": contract_type,
+                "content_hash": content_hash,
+            })
+        except Exception:
+            pass
+        return contract
+
+    def continue_contract_flow(user_id, phone, body, key, flow):
+        if not flow or flow["flow_type"] != "contract":
+            return False
+
+        state = flow["state"]
+        data = flow_data(flow)
+
+        if state == "choose_type":
+            raw = str(body or "").strip()
+            selected = raw.split(":", 1)[1] if raw.upper().startswith("CONTRACT_TYPE:") and ":" in raw else ""
+            valid = {item[0] for item in CONTRACT_TYPES}
+            if selected not in valid:
+                send_contract_type_menu(phone)
+                return True
+            data["contract_type"] = selected
+            set_assistant_flow(user_id, phone, "contract", "party_a", data)
+            send_text(phone, "Ótimo. Quem é a Parte A? Envie o nome completo da pessoa ou empresa.")
+            return True
+
+        if state == "party_a":
+            value = str(body or "").strip()
+            if len(value) < 2:
+                send_text(phone, "Envie o nome completo da Parte A.")
+                return True
+            data["party_a"] = value[:255]
+            set_assistant_flow(user_id, phone, "contract", "party_b", data)
+            send_text(phone, "Agora informe a Parte B — nome completo da pessoa ou empresa.")
+            return True
+
+        if state == "party_b":
+            value = str(body or "").strip()
+            if len(value) < 2:
+                send_text(phone, "Envie o nome completo da Parte B.")
+                return True
+            data["party_b"] = value[:255]
+            set_assistant_flow(user_id, phone, "contract", "description", data)
+            send_text(
+                phone,
+                "Descreva o objeto do contrato e as condições principais. Ex.: prestação de consultoria mensal por R$ 5.000 durante 12 meses.",
+            )
+            return True
+
+        if state == "description":
+            value = str(body or "").strip()
+            if len(value) < 8:
+                send_text(phone, "Descreva um pouco melhor o objeto/condições do contrato.")
+                return True
+            try:
+                contract = create_contract_from_flow(user_id, flow, value[:4000])
+                clear_assistant_flow(user_id, phone)
+                send_quick_reply(
+                    phone,
+                    f"Contrato criado ✅\n{contract.title}\nParte A: {contract.party_a}\nParte B: {contract.party_b}\n\nRevise em {PUBLIC_URL}/modelos e, quando estiver pronto, siga para assinatura.",
+                    [
+                        ("Assinaturas", "MENU_ASSINAR"),
+                        ("Criar outro", "MENU_CONTRATO"),
+                        ("Menu", "MENU"),
+                    ],
+                    "docwallet-contract-created",
+                )
+            except Exception as exc:
+                db.session.rollback()
+                send_text(phone, f"Não consegui criar o contrato agora: {str(exc)[:180]}")
+            return True
+
+        return False
 
     def send_signature_status(phone, user_id):
         pending = pending_signature_count(user_id)
@@ -281,6 +484,17 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log):
                 return True
             return False
 
+        current_flow = assistant_flow(user_id, phone)
+        if key in {"CANCELAR", "CANCELA", "PARAR"} and current_flow:
+            clear_assistant_flow(user_id, phone)
+            send_quick_reply(
+                phone,
+                "Fluxo cancelado. Nenhum contrato incompleto foi criado.",
+                [("Menu", "MENU")],
+                "docwallet-flow-cancelled",
+            )
+            return True
+
         menu_aliases = {"OI", "OLA", "MENU", "AJUDA", "INICIO", "COMEÇAR", "COMECAR", "MENU_AJUDA"}
         if key in menu_aliases:
             if key == "MENU_AJUDA":
@@ -301,8 +515,7 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log):
             return True
 
         if key in {"MENU_CONTRATO", "CONTRATO", "CRIAR CONTRATO", "CONTRATOS"}:
-            send_contract_help(phone)
-            return True
+            return start_contract_flow(user_id, phone)
 
         if key in {"MENU_ASSINAR", "ASSINAR", "ASSINATURA", "ASSINATURAS"}:
             send_signature_status(phone, user_id)
@@ -384,6 +597,26 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log):
                 "useCases": f"{PUBLIC_URL}/casos-de-uso",
             },
         }
+
+    with app.app_context():
+        db.session.execute(text("""
+            CREATE TABLE IF NOT EXISTS dw_whatsapp_assistant_flows (
+                id VARCHAR(36) PRIMARY KEY,
+                user_id VARCHAR(36) NOT NULL,
+                phone_e164 VARCHAR(32) NOT NULL,
+                flow_type VARCHAR(60) NOT NULL,
+                state VARCHAR(60) NOT NULL,
+                data_json TEXT,
+                expires_at TIMESTAMP NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL
+            )
+        """))
+        db.session.execute(text("""
+            CREATE INDEX IF NOT EXISTS idx_dw_assistant_flows_user
+            ON dw_whatsapp_assistant_flows(user_id, phone_e164, expires_at)
+        """))
+        db.session.commit()
 
     @app.get("/api/inbox/whatsapp/help")
     @auth_required
