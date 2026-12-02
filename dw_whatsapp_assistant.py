@@ -503,6 +503,21 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
             send_menu(phone)
             return True
 
+        global_action_keys = {
+            "MENU_DOCUMENTO", "DOCUMENTO", "ENVIAR DOCUMENTO", "UPLOAD",
+            "MENU_DESPESA", "DESPESA", "GASTO", "REEMBOLSO", "COMPROVANTE",
+            "MENU_CONTRATO", "CONTRATO", "CRIAR CONTRATO", "CONTRATOS",
+            "MENU_ASSINAR", "ASSINAR", "ASSINATURA", "ASSINATURAS",
+            "MENU_PENDENCIAS", "PENDENCIA", "PENDENCIAS", "ALERTAS",
+            "MENU_EQUIPE", "EQUIPE", "EMPRESA",
+            "MENU_BUSCAR", "BUSCAR", "BUSCAR DOCUMENTO", "INBOX", "DOCUMENTOS",
+            "MEUS GASTOS", "MINHAS DESPESAS", "DESPESAS", "MEUS REEMBOLSOS",
+        }
+        current_flow = assistant_flow(user_id, phone)
+        if current_flow and current_flow["flow_type"] == "contract" and key not in global_action_keys:
+            if continue_contract_flow(user_id, phone, body, key, current_flow):
+                return True
+
         if key in {"MENU_DOCUMENTO", "DOCUMENTO", "ENVIAR DOCUMENTO", "UPLOAD"}:
             send_document_help(phone)
             return True
