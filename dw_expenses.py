@@ -675,6 +675,17 @@ def install_expenses(app, db, Document, auth_required, fail, log):
                 updated_at TIMESTAMP NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS dw_expense_policy_limits (
+                workspace_id VARCHAR(36) NOT NULL,
+                category VARCHAR(80) NOT NULL,
+                currency VARCHAR(16) NOT NULL,
+                max_receipt_cents INTEGER NOT NULL,
+                updated_by VARCHAR(36) NOT NULL,
+                updated_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (workspace_id, category, currency)
+            )
+            """,
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_dw_expense_document ON dw_expense_submissions(document_id)",
             "CREATE INDEX IF NOT EXISTS idx_dw_expense_workspace ON dw_expense_submissions(workspace_id, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_dw_expense_user ON dw_expense_submissions(user_id, created_at)",
@@ -683,6 +694,102 @@ def install_expenses(app, db, Document, auth_required, fail, log):
         for statement in ddl:
             db.session.execute(text(statement))
         db.session.commit()
+
+    # V1 advisory limits per receipt, category and currency. No defaults:
+    # each company explicitly configures its own amounts.
+    policy_categories = {"alimentacao", "transporte", "hospedagem", "passagem", "material", "servico", "outros"}
+
+    def policy_access(workspace_id, write=False):
+        role = workspace_role(workspace_id, request.user.id)
+        if not role:
+            return fail("Workspace não encontrado ou sem acesso.", 404)
+        allowed = {"owner", "admin"} if write else {"owner", "admin", "manager"}
+        if role not in allowed:
+            return fail("Sem permissão para esta operação de políticas.", 403)
+        return None
+
+    @app.get("/api/workspaces/<workspace_id>/expenses/policies")
+    @auth_required
+    def list_expense_policies(workspace_id):
+        denied = policy_access(workspace_id)
+        if denied is not None:
+            return denied
+        rows = db.session.execute(text("""
+            SELECT category, currency, max_receipt_cents, updated_at
+              FROM dw_expense_policy_limits WHERE workspace_id = :w
+             ORDER BY category, currency
+        """), {"w": workspace_id}).mappings().all()
+        return jsonify({"success": True, "mode": "advisory",
+            "limits": [{"category": r["category"], "currency": r["currency"],
+                        "maxReceiptCents": r["max_receipt_cents"], "updatedAt": iso(r["updated_at"])}
+                       for r in rows]})
+
+    @app.put("/api/workspaces/<workspace_id>/expenses/policies/<category>/<currency>")
+    @auth_required
+    def put_expense_policy(workspace_id, category, currency):
+        denied = policy_access(workspace_id, write=True)
+        if denied is not None:
+            return denied
+        currency = currency.upper()
+        if category not in policy_categories or not re.fullmatch(r"[A-Z]{3}", currency):
+            return fail("Categoria ou moeda inválida.", 400)
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"maxReceiptCents"}:
+            return fail("Informe somente maxReceiptCents em centavos, ou null para remover.", 400)
+        limit = body["maxReceiptCents"]
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000000000):
+            return fail("Limite deve ser um inteiro positivo em centavos.", 400)
+        params = {"w": workspace_id, "category": category, "currency": currency}
+        if limit is None:
+            db.session.execute(text("""
+                DELETE FROM dw_expense_policy_limits
+                 WHERE workspace_id = :w AND category = :category AND currency = :currency
+            """), params)
+        else:
+            params.update({"limit": limit, "actor": request.user.id, "now": now()})
+            db.session.execute(text("""
+                INSERT INTO dw_expense_policy_limits
+                    (workspace_id, category, currency, max_receipt_cents, updated_by, updated_at)
+                VALUES (:w, :category, :currency, :limit, :actor, :now)
+                ON CONFLICT (workspace_id, category, currency) DO UPDATE SET
+                    max_receipt_cents = excluded.max_receipt_cents,
+                    updated_by = excluded.updated_by, updated_at = excluded.updated_at
+            """), params)
+        db.session.commit()
+        log("expense.policy.updated", request.user.id, "workspace", workspace_id,
+            {"category": category, "currency": currency, "maxReceiptCents": limit})
+        return jsonify({"success": True, "category": category, "currency": currency,
+                        "maxReceiptCents": limit, "mode": "advisory"})
+
+    @app.get("/api/workspaces/<workspace_id>/expenses/compliance")
+    @auth_required
+    def expense_compliance(workspace_id):
+        denied = policy_access(workspace_id)
+        if denied is not None:
+            return denied
+        # Evaluate only receipts explicitly submitted to this workspace.
+        # Current policy comparison is not a historical policy verdict.
+        # Unknown amounts remain unknown; never convert between currencies.
+        rows = db.session.execute(text("""
+            SELECT e.id, e.category, e.currency, e.amount_cents, e.status,
+                   p.max_receipt_cents, d.name AS document_name
+              FROM dw_expense_submissions e
+              JOIN dw_expense_policy_limits p ON p.workspace_id = e.workspace_id
+                AND p.category = e.category AND p.currency = e.currency
+              JOIN documents d ON d.id = e.document_id AND d.user_id = e.user_id
+             WHERE e.workspace_id = :w
+               AND (e.amount_cents IS NULL OR e.amount_cents > p.max_receipt_cents)
+             ORDER BY e.created_at DESC, e.id DESC LIMIT 101
+        """), {"w": workspace_id}).mappings().all()
+        return jsonify({"success": True, "mode": "advisory", "policyBasis": "current",
+                        "hasMore": len(rows) > 100,
+                        "findings": [{
+                            "expenseId": r["id"], "documentName": r["document_name"],
+                            "category": r["category"], "currency": r["currency"],
+                            "amountCents": r["amount_cents"], "maxReceiptCents": r["max_receipt_cents"],
+                            "status": r["status"],
+                            "reason": "missing_amount" if r["amount_cents"] is None else "over_limit",
+                        } for r in rows[:100]]})
 
     @app.get("/api/workspaces/<workspace_id>/expenses/duplicates")
     @auth_required
