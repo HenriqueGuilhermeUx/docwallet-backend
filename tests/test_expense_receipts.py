@@ -420,4 +420,57 @@ assert expense_id not in {r["expenseId"] for r in client.get(compliance_path, he
 assert client.put(limit_path, headers=headers, json={"maxReceiptCents": None}).status_code == 200
 assert client.get(compliance_path, headers=headers).get_json()["findings"] == []
 
+# Trip budgets are independently scoped to the exact trip, currency and period.
+budget_path = f"/api/workspaces/{workspace_id}/expenses/trip-budgets"
+budget_data = {"tripLabel": "Viagem orçamento CI", "currency": "BRL",
+               "start": "2026-11-01", "end": "2026-11-30", "budgetCents": 5000}
+assert client.get(budget_path, headers=headers).get_json()["budgets"] == []
+assert client.get(budget_path).status_code == 401
+assert client.get(budget_path, headers=duplicate_out_headers).status_code == 404
+assert client.put(budget_path, headers=duplicate_member_headers, json=budget_data).status_code == 403
+for invalid in ({"start": "2026-11-31"}, {"end": "2027-12-01"}, {"budgetCents": True},
+                {"budgetCents": 0}, {"tripLabel": " "}, {"currency": "BR"}):
+    assert client.put(budget_path, headers=headers, json={**budget_data, **invalid}).status_code == 400
+assert client.put(budget_path, headers=headers, json=budget_data).status_code == 200
+empty = client.get(budget_path, headers=headers).get_json()["budgets"][0]
+assert empty["receiptCount"] == 0 and empty["remainingKnownCents"] == 5000
+with app.app_context():
+    for idx, (ws, owner, trip, currency, date, status, amount) in enumerate([
+        (workspace_id, user_id, budget_data["tripLabel"], "BRL", "2026-11-15", "approved", 3000),
+        (workspace_id, dup_member_id, budget_data["tripLabel"], "BRL", "2026-11-16", "submitted", 2500),
+        (workspace_id, user_id, budget_data["tripLabel"], "BRL", "2026-11-17", "needs_review", None),
+        (workspace_id, user_id, budget_data["tripLabel"], "BRL", "2026-11-18", "rejected", 9000),
+        (workspace_id, user_id, budget_data["tripLabel"], "USD", "2026-11-15", "approved", 9000),
+        (workspace_id, user_id, budget_data["tripLabel"], "BRL", "2026-12-01", "approved", 9000),
+        (workspace_id, user_id, "Outra viagem", "BRL", "2026-11-15", "approved", 9000),
+        (other_workspace_id, dup_out_id, budget_data["tripLabel"], "BRL", "2026-11-15", "approved", 9000),
+    ]):
+        doc = Document(user_id=owner, name="Budget fixture", original_filename="budget.txt",
+            stored_filename=uuid.uuid4().hex + ".txt", file_path="/tmp/synthetic-budget",
+            file_type="text/plain", file_hash=hashlib.sha256(("budget-" + str(idx)).encode()).hexdigest(), file_size=0)
+        db.session.add(doc)
+        db.session.flush()
+        db.session.execute(db.text("""
+            INSERT INTO dw_expense_submissions
+            (id,workspace_id,user_id,document_id,source,status,expense_date,amount_cents,currency,trip_label,created_at,updated_at)
+            VALUES (:id,:w,:u,:d,'synthetic_ci',:status,:date,:amount,:currency,:trip,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        """), {"id": str(uuid.uuid4()), "w": ws, "u": owner, "d": doc.id, "status": status,
+               "date": date, "amount": amount, "currency": currency, "trip": trip})
+    db.session.commit()
+report = client.get(budget_path, headers=duplicate_member_headers)
+assert report.status_code == 200, report.get_data(as_text=True)
+item = report.get_json()["budgets"][0]
+assert item["receiptCount"] == 4
+assert item["start"] == budget_data["start"] and item["end"] == budget_data["end"]
+assert item["approvedCents"] == 3000 and item["pendingCents"] == 2500
+assert item["rejectedCents"] == 9000 and item["committedCents"] == 5500
+assert item["remainingKnownCents"] == -500 and item["overBudget"] is True
+assert item["missingAmountCount"] == 1 and item["incomplete"] is True
+assert client.get(f"/api/workspaces/{other_workspace_id}/expenses/trip-budgets", headers=duplicate_out_headers).get_json()["budgets"] == []
+assert client.put(budget_path, headers=headers, json={**budget_data, "budgetCents": 6000}).status_code == 200
+updated = client.get(budget_path, headers=headers).get_json()["budgets"][0]
+assert updated["remainingKnownCents"] == 500 and updated["overBudget"] is False and updated["incomplete"] is True
+assert client.put(budget_path, headers=headers, json={**budget_data, "budgetCents": None}).status_code == 200
+assert client.get(budget_path, headers=headers).get_json()["budgets"] == []
+
 print("DocWallet WhatsApp expense receipts smoke: OK")
