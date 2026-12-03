@@ -362,4 +362,62 @@ assert client.get(duplicate_path, headers=duplicate_out_headers).status_code == 
 assert client.get(duplicate_path).status_code == 401
 assert not client.get(f"/api/workspaces/{other_workspace_id}/expenses/duplicates", headers=duplicate_out_headers).get_json()["groups"]
 
+# Advisory policies do not set default limits or change existing approval status.
+policy_path = f"/api/workspaces/{workspace_id}/expenses/policies"
+compliance_path = f"/api/workspaces/{workspace_id}/expenses/compliance"
+limit_path = policy_path + "/transporte/BRL"
+assert client.get(policy_path, headers=headers).get_json()["limits"] == []
+assert client.get(compliance_path, headers=headers).get_json()["findings"] == []
+assert client.get(policy_path).status_code == 401
+assert client.get(policy_path, headers=duplicate_out_headers).status_code == 404
+assert client.get(compliance_path, headers=duplicate_member_headers).status_code == 403
+assert client.put(limit_path, headers=duplicate_member_headers, json={"maxReceiptCents": 1}).status_code == 403
+for invalid in (True, -1, 0, 1.5, "200", 1000000001):
+    assert client.put(limit_path, headers=headers, json={"maxReceiptCents": invalid}).status_code == 400
+assert client.put(policy_path + "/invalid/BRL", headers=headers, json={"maxReceiptCents": 1}).status_code == 400
+assert client.put(limit_path, headers=headers, json={"maxReceiptCents": 3000}).status_code == 200
+assert client.get(policy_path, headers=headers).get_json()["limits"][0]["maxReceiptCents"] == 3000
+
+# Create independent fixtures for a missing amount and a different currency.
+with app.app_context():
+    policy_ids = {}
+    for key, ws, owner, currency, amount in [
+        ("missing", workspace_id, user_id, "BRL", None),
+        ("usd", workspace_id, user_id, "USD", 5000),
+        ("external", other_workspace_id, dup_out_id, "BRL", 5000),
+        ("equal", workspace_id, user_id, "BRL", 3000),
+    ]:
+        doc = Document(user_id=owner, name="Policy " + key, original_filename="policy.txt",
+            stored_filename=uuid.uuid4().hex + ".txt", file_path="/tmp/synthetic-policy",
+            file_type="text/plain", file_hash=hashlib.sha256(key.encode()).hexdigest(), file_size=0)
+        db.session.add(doc)
+        db.session.flush()
+        policy_ids[key] = str(uuid.uuid4())
+        db.session.execute(db.text("""
+            INSERT INTO dw_expense_submissions
+                (id,workspace_id,user_id,document_id,source,status,amount_cents,currency,category,created_at,updated_at)
+            VALUES (:id,:w,:u,:d,'synthetic_ci','submitted',:a,:c,'transporte',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        """), {"id": policy_ids[key], "w": ws, "u": owner, "d": doc.id, "a": amount, "c": currency})
+    db.session.commit()
+
+response = client.get(compliance_path, headers=headers)
+assert response.status_code == 200, response.get_data(as_text=True)
+findings = {r["expenseId"]: r for r in response.get_json()["findings"]}
+assert findings[expense_id]["reason"] == "over_limit"
+assert findings[expense_id]["status"] == "approved"
+assert findings[policy_ids["missing"]]["reason"] == "missing_amount"
+assert findings[policy_ids["missing"]]["amountCents"] is None
+assert not any(policy_ids[k] in findings for k in ("usd", "external", "equal"))
+assert client.get(f"/api/workspaces/{other_workspace_id}/expenses/policies", headers=duplicate_out_headers).get_json()["limits"] == []
+with app.app_context():
+    db.session.execute(db.text("UPDATE dw_workspace_members SET role='manager' WHERE workspace_id=:w AND user_id=:u"),
+        {"w": workspace_id, "u": dup_member_id})
+    db.session.commit()
+assert client.get(compliance_path, headers=duplicate_member_headers).status_code == 200
+assert client.put(limit_path, headers=duplicate_member_headers, json={"maxReceiptCents": 1}).status_code == 403
+assert client.put(limit_path, headers=headers, json={"maxReceiptCents": 6000}).status_code == 200
+assert expense_id not in {r["expenseId"] for r in client.get(compliance_path, headers=headers).get_json()["findings"]}
+assert client.put(limit_path, headers=headers, json={"maxReceiptCents": None}).status_code == 200
+assert client.get(compliance_path, headers=headers).get_json()["findings"] == []
+
 print("DocWallet WhatsApp expense receipts smoke: OK")
