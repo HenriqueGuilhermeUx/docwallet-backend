@@ -47,6 +47,8 @@ jobs:
         run: python tests/test_gupshup_signature_delivery.py
       - name: Growth, plans and WhatsApp smoke
         run: python tests/test_growth_routes.py
+      - name: Simulated Pix checkout and renewal safety
+        run: python tests/test_payment_activation.py
       - name: WhatsApp expense receipts smoke
         run: python tests/test_expense_receipts.py
       - name: WhatsApp assistant menu smoke
