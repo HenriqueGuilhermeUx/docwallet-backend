@@ -38,6 +38,36 @@ def install_payments(app, db, auth_required, fail, log):
                 updated_at TIMESTAMP NOT NULL
             )
         """))
+        db.session.execute(text("""
+            CREATE TABLE IF NOT EXISTS dw_plan_payment_activations (
+                payment_id VARCHAR(36) PRIMARY KEY,
+                user_id VARCHAR(36) NOT NULL,
+                origin VARCHAR(40) NOT NULL,
+                created_at TIMESTAMP NOT NULL
+            )
+        """))
+        db.session.execute(text("""
+            CREATE TABLE IF NOT EXISTS dw_payment_migrations (
+                migration_id VARCHAR(80) PRIMARY KEY
+            )
+        """))
+        # Existing paid plan intents predate the ledger and cannot safely be
+        # re-credited. Preserve the current subscription exactly. Ambiguous
+        # historical payments require reconciliation rather than another grant.
+        migrated = db.session.execute(text("""
+            INSERT INTO dw_payment_migrations (migration_id)
+            VALUES ('plan_payment_activation_v1') ON CONFLICT DO NOTHING
+        """))
+        if migrated.rowcount == 1:
+            db.session.execute(text("""
+                INSERT INTO dw_plan_payment_activations
+                    (payment_id, user_id, origin, created_at)
+                SELECT id, user_id, 'legacy_paid_review', CURRENT_TIMESTAMP
+                  FROM payment_intents
+                 WHERE status = 'paid'
+                   AND product_type IN ('pro', 'team', 'pro_monthly', 'team_monthly')
+                ON CONFLICT DO NOTHING
+            """))
         db.session.commit()
 
     def normalize_product(product_type):
@@ -77,6 +107,20 @@ def install_payments(app, db, auth_required, fail, log):
         if item.status != 'paid' or product not in ('pro', 'team'):
             return False
 
+        # Serialize renewals for a user (including different paid intents).
+        # The unique payment claim and subscription grant share a transaction.
+        locked = db.session.execute(text("UPDATE users SET plan = plan WHERE id = :u"), {'u': item.user_id})
+        if locked.rowcount != 1:
+            db.session.rollback()
+            return False
+        claimed = db.session.execute(text("""
+            INSERT INTO dw_plan_payment_activations (payment_id, user_id, origin, created_at)
+            VALUES (:payment, :u, 'verified', :now) ON CONFLICT DO NOTHING
+        """), {'payment': item.id, 'u': item.user_id, 'now': dt.datetime.utcnow()})
+        if claimed.rowcount != 1:
+            db.session.rollback()
+            return False
+
         existing = db.session.execute(text("""
             SELECT plan, status, provider_ref, current_period_end
               FROM dw_subscriptions
@@ -85,7 +129,8 @@ def install_payments(app, db, auth_required, fail, log):
         """), {'u': item.user_id}).mappings().first()
 
         activation_ref = item.id
-        if existing and existing['provider_ref'] == activation_ref and existing['status'] == 'active':
+        if existing and existing['provider_ref'] == activation_ref:
+            db.session.commit()
             return False
 
         now = dt.datetime.utcnow()
@@ -234,7 +279,12 @@ def install_payments(app, db, auth_required, fail, log):
         charge = charge_from_payload(provider_payload)
         pix = pix_from_charge(charge)
         provider_status = charge.get('status') or pix.get('status')
-        item.status = normalize_provider_status(provider_status)
+        verified_status = normalize_provider_status(provider_status)
+        if normalize_product(item.product_type) in ('pro', 'team') and verified_status == 'paid':
+            # Never grant subscription time based on a different charge or value.
+            if charge.get('correlationID') != item.provider_ref or type(charge.get('value')) is not int or charge['value'] != item.amount_cents:
+                raise ValueError('Cobrança Pix não corresponde ao pagamento do plano.')
+        item.status = verified_status
         item.payload = provider_payload
         db.session.commit()
         return item
@@ -339,9 +389,11 @@ def install_payments(app, db, auth_required, fail, log):
                 item = refresh_woovi_status(item)
                 activate_plan_if_paid(item)
             except urllib.error.HTTPError as exc:
+                db.session.rollback()
                 body_text = exc.read().decode('utf-8') if exc.fp else ''
                 return fail('Erro ao consultar pagamento Woovi: ' + body_text[:200], 400)
             except Exception as exc:
+                db.session.rollback()
                 return fail('Erro ao consultar pagamento Woovi: ' + str(exc), 400)
 
         return jsonify({'success': True, 'payment': payment_to_dict(item)})
@@ -361,14 +413,14 @@ def install_payments(app, db, auth_required, fail, log):
 
         # Do not activate a plan from the webhook body alone. Re-read the
         # canonical charge at Woovi before trusting a paid status.
-        item.payload = body
-        db.session.commit()
+        # Preserve the last canonical provider payload until verification succeeds.
         verified = False
         try:
             item = refresh_woovi_status(item)
             activate_plan_if_paid(item)
             verified = True
         except Exception as exc:
+            db.session.rollback()
             log('payment.woovi.webhook_verify_failed', item.user_id, 'payment', item.id, {
                 'error': str(exc)[:300],
             })
