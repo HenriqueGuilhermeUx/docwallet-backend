@@ -686,6 +686,19 @@ def install_expenses(app, db, Document, auth_required, fail, log):
                 PRIMARY KEY (workspace_id, category, currency)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS dw_expense_trip_budgets (
+                workspace_id VARCHAR(36) NOT NULL,
+                trip_label VARCHAR(180) NOT NULL,
+                currency VARCHAR(16) NOT NULL,
+                start_date DATE NOT NULL,
+                end_date DATE NOT NULL,
+                budget_cents INTEGER NOT NULL,
+                updated_by VARCHAR(36) NOT NULL,
+                updated_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (workspace_id, trip_label, currency, start_date, end_date)
+            )
+            """,
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_dw_expense_document ON dw_expense_submissions(document_id)",
             "CREATE INDEX IF NOT EXISTS idx_dw_expense_workspace ON dw_expense_submissions(workspace_id, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_dw_expense_user ON dw_expense_submissions(user_id, created_at)",
@@ -790,6 +803,104 @@ def install_expenses(app, db, Document, auth_required, fail, log):
                             "status": r["status"],
                             "reason": "missing_amount" if r["amount_cents"] is None else "over_limit",
                         } for r in rows[:100]]})
+
+    @app.put("/api/workspaces/<workspace_id>/expenses/trip-budgets")
+    @auth_required
+    def put_trip_budget(workspace_id):
+        denied = policy_access(workspace_id, write=True)
+        if denied is not None:
+            return denied
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"tripLabel", "currency", "start", "end", "budgetCents"}:
+            return fail("Informe viagem, moeda, início, fim e orçamento em centavos.", 400)
+        trip = body["tripLabel"]
+        currency = body["currency"]
+        if not isinstance(trip, str) or not trip.strip() or len(trip.strip()) > 180:
+            return fail("Nome da viagem inválido.", 400)
+        if not isinstance(currency, str) or not re.fullmatch(r"[A-Za-z]{3}", currency):
+            return fail("Moeda inválida.", 400)
+        try:
+            start = dt.date.fromisoformat(body["start"])
+            end = dt.date.fromisoformat(body["end"])
+            if start.isoformat() != body["start"] or end.isoformat() != body["end"]:
+                raise ValueError()
+            if end < start or (end - start).days > 365:
+                raise ValueError()
+        except (ValueError, TypeError):
+            return fail("Informe período de até 366 dias em AAAA-MM-DD.", 400)
+        budget = body["budgetCents"]
+        if budget is not None and (type(budget) is not int or not 1 <= budget <= 1000000000):
+            return fail("Orçamento deve ser inteiro positivo em centavos, ou null para remover.", 400)
+        params = {"w": workspace_id, "trip": trip.strip(), "currency": currency.upper(),
+                  "start": start.isoformat(), "end": end.isoformat()}
+        if budget is None:
+            db.session.execute(text("""
+                DELETE FROM dw_expense_trip_budgets
+                 WHERE workspace_id = :w AND trip_label = :trip AND currency = :currency
+                   AND start_date = :start AND end_date = :end
+            """), params)
+        else:
+            params.update({"budget": budget, "actor": request.user.id, "now": now()})
+            db.session.execute(text("""
+                INSERT INTO dw_expense_trip_budgets
+                    (workspace_id, trip_label, currency, start_date, end_date, budget_cents, updated_by, updated_at)
+                VALUES (:w, :trip, :currency, :start, :end, :budget, :actor, :now)
+                ON CONFLICT (workspace_id, trip_label, currency, start_date, end_date) DO UPDATE SET
+                    budget_cents = excluded.budget_cents, updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+            """), params)
+        db.session.commit()
+        log("expense.trip_budget.updated", request.user.id, "workspace", workspace_id,
+            {"tripLabel": params["trip"], "currency": params["currency"],
+             "start": params["start"], "end": params["end"], "budgetCents": budget})
+        return jsonify({"success": True, "mode": "advisory"})
+
+    @app.get("/api/workspaces/<workspace_id>/expenses/trip-budgets")
+    @auth_required
+    def list_trip_budgets(workspace_id):
+        denied = policy_access(workspace_id)
+        if denied is not None:
+            return denied
+        # Each budget is an independent date window; overlapping windows
+        # are not summed. Exact trip labels and currencies avoid false matches.
+        # A missing amount is counted separately and never treated as known.
+        rows = db.session.execute(text("""
+            WITH budgets AS (
+                SELECT * FROM dw_expense_trip_budgets WHERE workspace_id = :w
+                 ORDER BY start_date DESC, trip_label, currency, end_date DESC LIMIT 101
+            )
+            SELECT b.trip_label, b.currency, b.start_date, b.end_date, b.budget_cents,
+                   COUNT(e.id) AS receipt_count,
+                   COALESCE(SUM(CASE WHEN e.status = 'approved' THEN e.amount_cents ELSE 0 END), 0) AS approved_cents,
+                   COALESCE(SUM(CASE WHEN e.status IN ('submitted', 'needs_review') THEN e.amount_cents ELSE 0 END), 0) AS pending_cents,
+                   COALESCE(SUM(CASE WHEN e.status = 'rejected' THEN e.amount_cents ELSE 0 END), 0) AS rejected_cents,
+                   SUM(CASE WHEN e.id IS NOT NULL AND e.status IN ('approved', 'submitted', 'needs_review')
+                             AND e.amount_cents IS NULL THEN 1 ELSE 0 END) AS missing_count
+              FROM budgets b
+              LEFT JOIN dw_expense_submissions e ON e.workspace_id = b.workspace_id
+                AND e.trip_label = b.trip_label AND e.currency = b.currency
+                AND COALESCE(e.expense_date, DATE(e.created_at)) BETWEEN b.start_date AND b.end_date
+             GROUP BY b.trip_label, b.currency, b.start_date, b.end_date, b.budget_cents
+             ORDER BY b.start_date DESC, b.trip_label, b.currency, b.end_date DESC
+        """), {"w": workspace_id}).mappings().all()
+        items = []
+        for row in rows[:100]:
+            approved = int(row["approved_cents"])
+            pending = int(row["pending_cents"])
+            committed = approved + pending
+            missing = int(row["missing_count"])
+            budget = int(row["budget_cents"])
+            items.append({"tripLabel": row["trip_label"], "currency": row["currency"],
+                          "start": iso(row["start_date"]), "end": iso(row["end_date"]),
+                          "budgetCents": budget, "receiptCount": int(row["receipt_count"]),
+                          "approvedCents": approved, "pendingCents": pending,
+                          "rejectedCents": int(row["rejected_cents"]), "committedCents": committed,
+                          "remainingKnownCents": budget - committed, "missingAmountCount": missing,
+                          "overBudget": committed > budget, "incomplete": missing > 0})
+        return jsonify({"success": True, "mode": "advisory",
+                        "dateBasis": "expense_date_or_submission_date",
+                        "matchBasis": "exact_trip_label_and_currency",
+                        "hasMore": len(rows) > 100, "budgets": items})
 
     @app.get("/api/workspaces/<workspace_id>/expenses/duplicates")
     @auth_required
