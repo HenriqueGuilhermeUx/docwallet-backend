@@ -6,22 +6,30 @@ text = path.read_text(encoding='utf-8')
 snippet = r'''
 
 # BEGIN_DW_REVIEW_USER
-@app.get('/api/review/ensure-google-user')
 @app.post('/api/review/ensure-google-user')
 def _dw_ensure_google_review_user():
-    import os as _os
-    secret = (_os.environ.get('DOCWALLET_REVIEW_SETUP_SECRET') or '').strip()
-    provided = (__import__('flask').request.headers.get('X-Setup-Secret') or __import__('flask').request.args.get('secret') or '').strip()
-    if secret and provided != secret:
+    """Cria/atualiza a conta de teste do revisor do Google Play.
+
+    Fechado por padrão: só funciona com DOCWALLET_REVIEW_SETUP_SECRET,
+    DOCWALLET_REVIEW_EMAIL e DOCWALLET_REVIEW_PASSWORD definidos no ambiente,
+    e o segredo vai só no header X-Setup-Secret.
+    """
+    secret = (os.environ.get('DOCWALLET_REVIEW_SETUP_SECRET') or '').strip()
+    provided = (request.headers.get('X-Setup-Secret') or '').strip()
+    if not secret or not provided or not hmac.compare_digest(provided, secret):
         return error_response('Acesso negado.', 403)
 
-    email = (_os.environ.get('DOCWALLET_REVIEW_EMAIL') or 'google.review@docwallet.app').strip().lower()
-    password = _os.environ.get('DOCWALLET_REVIEW_PASSWORD') or 'DocWalletReview@2026'
-    name = _os.environ.get('DOCWALLET_REVIEW_NAME') or 'Google Play Reviewer'
+    email = (os.environ.get('DOCWALLET_REVIEW_EMAIL') or '').strip().lower()
+    password = os.environ.get('DOCWALLET_REVIEW_PASSWORD') or ''
+    name = os.environ.get('DOCWALLET_REVIEW_NAME') or 'Google Play Reviewer'
+    if not email or len(password) < 12:
+        return error_response('Conta de revisão não configurada no ambiente.', 503)
 
     user = User.query.filter_by(email=email).first()
+    if user and user.name != name:
+        # Nunca reescreve a senha de uma conta que não é a de revisão.
+        return error_response('Este e-mail pertence a outra conta.', 409)
     if user:
-        user.name = name
         user.password_hash = hash_password(password)
         user.plan = user.plan or 'free'
     else:

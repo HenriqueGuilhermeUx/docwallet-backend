@@ -28,6 +28,13 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from werkzeug.utils import secure_filename
 
+from dw_filesafety import (
+    legacy_session_query_allowed,
+    make_download_token,
+    read_download_token,
+    safe_mimetype,
+)
+
 try:
     from web3 import Web3
 except Exception:  # pragma: no cover
@@ -55,7 +62,17 @@ ALLOWED_MIMES = {
     "application/octet-stream",
 }
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "dev-docwallet-change-me")
+_INSECURE_JWT_SECRETS = {"", "dev-docwallet-change-me", "troque-por-uma-chave-grande-e-segura"}
+JWT_SECRET = (os.environ.get("JWT_SECRET") or "").strip()
+if JWT_SECRET in _INSECURE_JWT_SECRETS:
+    if os.environ.get("DOCWALLET_ALLOW_DEV_JWT_SECRET", "").lower() == "true":
+        JWT_SECRET = "dev-docwallet-change-me"
+        print("ATENÇÃO: JWT_SECRET de desenvolvimento em uso. Nunca use isso em produção.")
+    else:
+        raise RuntimeError(
+            "JWT_SECRET ausente ou inseguro. Defina uma chave longa e aleatória no ambiente "
+            "(ou DOCWALLET_ALLOW_DEV_JWT_SECRET=true só para desenvolvimento local)."
+        )
 JWT_EXPIRES_HOURS = int(os.environ.get("JWT_EXPIRES_HOURS", "168"))
 
 NEXA_API_URL = os.environ.get("NEXA_API_URL", "https://nexa-backend-p2u0.onrender.com/api/v1").rstrip("/")
@@ -111,6 +128,14 @@ else:
         if app_origin not in origins:
             origins.append(app_origin)
 CORS(app, resources={r"/api/*": {"origins": origins}}, supports_credentials=False)
+
+
+@app.after_request
+def _dw_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    return response
 
 db = SQLAlchemy(app)
 
@@ -258,15 +283,20 @@ def _reset_db_session():
 def current_user_from_request() -> Optional[User]:
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
-        query_session = request.args.get("s") or ""
-        if query_session:
-            auth = "Bearer " + query_session
-        else:
-            return None
+        return None
     token = auth.replace("Bearer ", "", 1).strip()
+    return user_from_session_token(token)
+
+
+def user_from_session_token(token: str) -> Optional[User]:
+    if not token:
+        return None
     try:
         payload = decode_token(token)
     except Exception:
+        return None
+    if payload.get("purpose"):
+        # Tokens de uso restrito (ex.: download de um arquivo) não valem como sessão.
         return None
 
     user_id = payload.get("sub")
@@ -327,6 +357,9 @@ def document_to_dict(document: Document) -> Dict[str, Any]:
         "certificate_id": document.certificate_id,
         "created_at": document.created_at.isoformat() + "Z",
         "download_url": f"/api/documents/{document.id}/download",
+        # URL que funciona sem a sessão: o token vale só para este arquivo e expira.
+        "file_url": f"/api/documents/{document.id}/download?dt="
+        + make_download_token(document.user_id, f"doc:{document.id}"),
     }
 
 
@@ -549,16 +582,68 @@ def register():
     return jsonify({"success": True, "token": create_token(user), "user": user_to_dict(user)}), 201
 
 
+LOGIN_WINDOW_SECONDS = int(os.environ.get("LOGIN_RATE_WINDOW_SECONDS", "900"))
+LOGIN_MAX_FAILS_PER_EMAIL = int(os.environ.get("LOGIN_MAX_FAILS_PER_EMAIL", "8"))
+LOGIN_MAX_FAILS_PER_IP = int(os.environ.get("LOGIN_MAX_FAILS_PER_IP", "30"))
+_login_failures: Dict[str, list] = {}
+
+
+def _client_ip() -> str:
+    # Render coloca o IP real do cliente no primeiro item do X-Forwarded-For.
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return forwarded or (request.remote_addr or "unknown")
+
+
+def _recent_failures(key: str, now: float) -> list:
+    items = [t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+    if items:
+        _login_failures[key] = items
+    else:
+        _login_failures.pop(key, None)
+    return items
+
+
+def login_blocked_for(email: str) -> int:
+    """Segundos até liberar, ou 0. Limite em memória por worker (simples, sem Redis)."""
+    import time
+    now = time.time()
+    for key, limit in ((f"e:{email}", LOGIN_MAX_FAILS_PER_EMAIL), (f"i:{_client_ip()}", LOGIN_MAX_FAILS_PER_IP)):
+        items = _recent_failures(key, now)
+        if len(items) >= limit:
+            return max(1, int(LOGIN_WINDOW_SECONDS - (now - items[0])))
+    return 0
+
+
+def register_login_failure(email: str) -> None:
+    import time
+    now = time.time()
+    for key in (f"e:{email}", f"i:{_client_ip()}"):
+        _login_failures.setdefault(key, []).append(now)
+    if len(_login_failures) > 20000:  # evita crescer sem limite
+        for key in list(_login_failures)[:5000]:
+            _login_failures.pop(key, None)
+
+
+def clear_login_failures(email: str) -> None:
+    _login_failures.pop(f"e:{email}", None)
+
+
 @app.post("/api/auth/login")
 def login():
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
 
+    blocked = login_blocked_for(email)
+    if blocked:
+        return error_response("Muitas tentativas. Aguarde alguns minutos e tente de novo.", 429, {"retryAfterSeconds": blocked})
+
     user = User.query.filter_by(email=email).first()
     if not user or not verify_password(password, user.password_hash):
+        register_login_failure(email)
         return error_response("E-mail ou senha incorretos.", 401)
 
+    clear_login_failures(email)
     audit("auth.login", user.id, "user", user.id)
     return jsonify({"success": True, "token": create_token(user), "user": user_to_dict(user)})
 
@@ -919,8 +1004,11 @@ def upload_document():
     doc_type = (request.form.get("type") or "other").strip()
     category = (request.form.get("category") or "other").strip()
 
+    ext = file.filename.rsplit(".", 1)[1].lower()
+    # secure_filename pode apagar o nome inteiro (ex.: só caracteres não latinos).
     safe_original = secure_filename(file.filename)
-    ext = safe_original.rsplit(".", 1)[1].lower()
+    if not safe_original.lower().endswith("." + ext):
+        safe_original = f"documento.{ext}"
     stored_filename = f"{uuid.uuid4().hex}.{ext}"
     user_dir = UPLOAD_DIR / request.user.id
     user_dir.mkdir(parents=True, exist_ok=True)
@@ -929,7 +1017,8 @@ def upload_document():
 
     file_hash = sha256_file(file_path)
     file_size = file_path.stat().st_size
-    file_type = file.mimetype if file.mimetype in ALLOWED_MIMES else file.mimetype
+    # Nunca confie no Content-Type enviado pelo cliente.
+    file_type = safe_mimetype(stored_filename)
 
     document = Document(
         user_id=request.user.id,
@@ -966,16 +1055,36 @@ def get_document(document_id: str):
     return jsonify({"success": True, "document": document_to_dict(document)})
 
 
+def user_for_file_download(scope: str) -> Optional[User]:
+    """Aceita: header Authorization, token de download do próprio arquivo (?dt=)
+    ou, enquanto houver APK antigo em uso, a sessão em ?s= (só nesta rota)."""
+    user = current_user_from_request()
+    if user:
+        return user
+    user_id = read_download_token(request.args.get("dt") or "", scope)
+    if user_id:
+        return db.session.get(User, user_id)
+    legacy = request.args.get("s") or ""
+    if legacy and legacy_session_query_allowed():
+        return user_from_session_token(legacy)
+    return None
+
+
 @app.get("/api/documents/<document_id>/download")
-@require_auth
 def download_document(document_id: str):
-    document = Document.query.filter_by(id=document_id, user_id=request.user.id).first()
+    try:
+        user = user_for_file_download(f"doc:{document_id}")
+    except TransientDatabaseError:
+        return error_response("Banco temporariamente indisponível. Tente novamente em instantes.", 503)
+    if not user:
+        return error_response("Token inválido ou ausente.", 401)
+    document = Document.query.filter_by(id=document_id, user_id=user.id).first()
     if not document:
         return error_response("Documento não encontrado.", 404)
     path = Path(document.file_path)
     if not path.exists():
         return error_response("Arquivo não encontrado no storage.", 404)
-    return send_file(path, as_attachment=True, download_name=document.original_filename, mimetype=document.file_type)
+    return send_file(path, as_attachment=True, download_name=document.original_filename, mimetype=safe_mimetype(path.name))
 
 
 @app.delete("/api/documents/<document_id>")
@@ -1309,7 +1418,7 @@ _dw_install_docflow_sign_bridge(app, db, require_auth, error_response, audit)
 
 # BEGIN_DW_WORKSPACE_INSTALL
 from dw_workspace import install_workspace as _dw_install_workspace
-_dw_install_workspace(app, db, Document, require_auth, error_response, audit)
+_dw_install_workspace(app, db, Document, require_auth, error_response, audit, user_for_file_download)
 # END_DW_WORKSPACE_INSTALL
 
 # BEGIN_DW_GROWTH_INSTALL
@@ -1341,22 +1450,30 @@ _dw_install_icp_signature(app, db, require_auth, error_response, audit)
 
 
 # BEGIN_DW_REVIEW_USER
-@app.get('/api/review/ensure-google-user')
 @app.post('/api/review/ensure-google-user')
 def _dw_ensure_google_review_user():
-    import os as _os
-    secret = (_os.environ.get('DOCWALLET_REVIEW_SETUP_SECRET') or '').strip()
-    provided = (__import__('flask').request.headers.get('X-Setup-Secret') or __import__('flask').request.args.get('secret') or '').strip()
-    if secret and provided != secret:
+    """Cria/atualiza a conta de teste do revisor do Google Play.
+
+    Fechado por padrão: só funciona com DOCWALLET_REVIEW_SETUP_SECRET,
+    DOCWALLET_REVIEW_EMAIL e DOCWALLET_REVIEW_PASSWORD definidos no ambiente,
+    e o segredo vai só no header X-Setup-Secret.
+    """
+    secret = (os.environ.get('DOCWALLET_REVIEW_SETUP_SECRET') or '').strip()
+    provided = (request.headers.get('X-Setup-Secret') or '').strip()
+    if not secret or not provided or not hmac.compare_digest(provided, secret):
         return error_response('Acesso negado.', 403)
 
-    email = (_os.environ.get('DOCWALLET_REVIEW_EMAIL') or 'google.review@docwallet.app').strip().lower()
-    password = _os.environ.get('DOCWALLET_REVIEW_PASSWORD') or 'DocWalletReview@2026'
-    name = _os.environ.get('DOCWALLET_REVIEW_NAME') or 'Google Play Reviewer'
+    email = (os.environ.get('DOCWALLET_REVIEW_EMAIL') or '').strip().lower()
+    password = os.environ.get('DOCWALLET_REVIEW_PASSWORD') or ''
+    name = os.environ.get('DOCWALLET_REVIEW_NAME') or 'Google Play Reviewer'
+    if not email or len(password) < 12:
+        return error_response('Conta de revisão não configurada no ambiente.', 503)
 
     user = User.query.filter_by(email=email).first()
+    if user and user.name != name:
+        # Nunca reescreve a senha de uma conta que não é a de revisão.
+        return error_response('Este e-mail pertence a outra conta.', 409)
     if user:
-        user.name = name
         user.password_hash = hash_password(password)
         user.plan = user.plan or 'free'
     else:

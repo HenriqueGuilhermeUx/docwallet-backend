@@ -5,6 +5,8 @@ def install_links(app, db, Document, auth_required, fail, log):
     from pathlib import Path
     from flask import request, jsonify, send_file
 
+    from dw_filesafety import inline_allowed, safe_mimetype
+
     class SharedAccess(db.Model):
         __tablename__ = 'shared_access'
         id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -125,4 +127,6 @@ def install_links(app, db, Document, auth_required, fail, log):
         force_download = request.args.get('download') == '1'
         if force_download and not item.allow_download:
             return fail('Download não permitido.', 403)
-        return send_file(path, as_attachment=force_download, download_name=doc.original_filename, mimetype=doc.file_type)
+        # Tipo vem da extensão guardada; formato fora da lista segura sempre baixa.
+        as_attachment = force_download or not inline_allowed(path.name)
+        return send_file(path, as_attachment=as_attachment, download_name=doc.original_filename, mimetype=safe_mimetype(path.name))

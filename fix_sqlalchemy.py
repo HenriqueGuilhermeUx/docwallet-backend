@@ -34,10 +34,8 @@ text = text.replace(
     "            details=metadata or {},",
 )
 
-text = text.replace(
-    "def current_user_from_request() -> Optional[User]:\n    auth = request.headers.get(\"Authorization\", \"\")\n    if not auth.startswith(\"Bearer \"):\n        return None\n    token = auth.replace(\"Bearer \", \"\", 1).strip()",
-    "def current_user_from_request() -> Optional[User]:\n    auth = request.headers.get(\"Authorization\", \"\")\n    if not auth.startswith(\"Bearer \"):\n        query_session = request.args.get(\"s\") or \"\"\n        if query_session:\n            auth = \"Bearer \" + query_session\n        else:\n            return None\n    token = auth.replace(\"Bearer \", \"\", 1).strip()",
-)
+# (removido em 12/2026) Este script recolocava a sessão em ?s= em todas as rotas.
+# Hoje a sessão vai só no header; ?s= vale apenas nas rotas de download (dw_filesafety).
 
 # Do not translate a transient database disconnect into a false authentication
 # failure. Retry once with a fresh SQLAlchemy session; if the database is still

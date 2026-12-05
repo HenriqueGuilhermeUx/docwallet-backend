@@ -7,6 +7,7 @@ certificate interaction happens in the provider-hosted signing session.
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import re
@@ -885,7 +886,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
         """
         secret = os.environ.get("ICP_SIGNATURE_CALLBACK_SECRET", "").strip()
         provided = request.headers.get("X-DocWallet-ICP-Secret", "").strip()
-        if not secret or provided != secret:
+        if not secret or not provided or not hmac.compare_digest(provided, secret):
             return fail("Callback ICP não autorizado.", 401)
         body = request.get_json(silent=True) or {}
         external_id = body.get("externalSessionId") or body.get("external_session_id")
