@@ -185,7 +185,7 @@ class LacunaRestPkiProvider:
         return_url = f"{self.public_url}/sign/{party['code']}"
 
         document = {
-            "id": str(req["id"]),
+            # Inline document: Rest PKI Core requires `file` without `id`.
             "file": {
                 "mimeType": "application/pdf",
                 "content": base64.b64encode(pdf_bytes).decode("ascii"),

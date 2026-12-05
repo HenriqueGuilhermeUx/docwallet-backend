@@ -118,7 +118,6 @@ def install_sign(app, db, auth_required, fail, log):
 
     def pack_party(p, public=False):
         out = {
-            'id': p.id,
             'name': p.name,
             'email': p.email,
             'status': p.status,
@@ -126,6 +125,7 @@ def install_sign(app, db, auth_required, fail, log):
         }
         if not public:
             out.update({
+                'id': p.id,
                 'phone': p.phone,
                 'code': p.code,
                 'url': '/sign/' + p.code,
@@ -151,7 +151,7 @@ def install_sign(app, db, auth_required, fail, log):
             return None
         return {'name': p.name, 'email': p.email, 'url': '/sign/' + p.code, 'code': p.code}
 
-    def pack_request(req, parties=None):
+    def pack_request(req, parties=None, public=False):
         parties = parties if parties is not None else SignatureParty.query.filter_by(request_id=req.id).order_by(SignatureParty.id).all()
         progress = progress_for(parties)
         return {
@@ -166,7 +166,10 @@ def install_sign(app, db, auth_required, fail, log):
             'signed_count': progress['signed'],
             'pending_count': progress['pending'],
             'progress_percent': progress['percent'],
-            'parties': [pack_party(p) for p in parties],
+            'parties': [
+                ({'name': p.name, 'status': p.status, 'signed_at': iso(p.signed_at)} if public else pack_party(p))
+                for p in parties
+            ],
         }
 
     def build_evidence(req, parties=None, events=None):
@@ -346,7 +349,7 @@ def install_sign(app, db, auth_required, fail, log):
         parties = SignatureParty.query.filter_by(request_id=req.id).order_by(SignatureParty.id).all()
         db.session.add(SignatureEvent(request_id=req.id, party_id=party.id, event_type='link.opened', payload={'ip': request.headers.get('X-Forwarded-For', request.remote_addr or '')[:80]}))
         db.session.commit()
-        return jsonify({'success': True, 'request': pack_request(req, parties), 'party': pack_party(party, public=True), 'contract_content': req.contract_content})
+        return jsonify({'success': True, 'request': pack_request(req, parties, public=True), 'party': pack_party(party, public=True), 'contract_content': req.contract_content})
 
     def notify_nexjud_completed(req):
         """Best-effort closed-loop signal. Signature success never depends on NexJud."""
@@ -465,5 +468,4 @@ def install_sign(app, db, auth_required, fail, log):
         if req.status == 'completed':
             notify_nexjud_completed(req)
         parties = SignatureParty.query.filter_by(request_id=req.id).order_by(SignatureParty.id).all()
-        next_party = SignatureParty.query.filter(SignatureParty.request_id == req.id, SignatureParty.status != 'signed').order_by(SignatureParty.id).first()
-        return jsonify({'success': True, 'request': pack_request(req, parties), 'party': pack_party(party, public=True), 'next_party': pack_next_party(next_party)})
+        return jsonify({'success': True, 'request': pack_request(req, parties, public=True), 'party': pack_party(party, public=True), 'next_party': None})
