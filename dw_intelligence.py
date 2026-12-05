@@ -24,6 +24,17 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
     STORE_RAW = os.environ.get("DOCUMENT_INTELLIGENCE_STORE_RAW_TEXT", "true").lower() == "true"
     ALLOW_EXTERNAL = os.environ.get("DOCUMENT_INTELLIGENCE_ALLOW_EXTERNAL", "false").lower() == "true"
 
+    # Documentos de identidade e de saúde nunca guardam o texto do OCR: os dados úteis
+    # (tipo, número, validade, emissor) já vão para colunas próprias. Vale com qualquer
+    # valor de DOCUMENT_INTELLIGENCE_STORE_RAW_TEXT.
+    NO_RAW_TEXT_TYPES = {"IDENTITY", "MEDICAL_DOCUMENT"}
+
+    def stored_raw_text(result):
+        if str(result.get("documentType") or "").upper() in NO_RAW_TEXT_TYPES:
+            return None
+        raw = result.get("rawText") or ""
+        return raw if STORE_RAW else compact(raw, 1000)
+
     DOCUMENT_TYPES = {"CONTRACT", "NDA", "INVOICE", "RECEIPT", "IDENTITY", "CERTIFICATE", "POWER_OF_ATTORNEY", "CORPORATE_DOCUMENT", "LEGAL_DOCUMENT", "MEDICAL_DOCUMENT", "OTHER"}
 
     class DocumentIntelligence(db.Model):
@@ -505,7 +516,7 @@ def install_intelligence(app, db, Document, auth_required, fail, log):
     def store(document, user_id, result):
         DocumentIntelligence.query.filter_by(user_id=user_id, document_id=document.id, is_current=True).update({"is_current": False})
         version = ensure_version(document, user_id)
-        row = DocumentIntelligence(user_id=user_id, document_id=document.id, provider=result.get("metadata", {}).get("provider") or PROVIDER_NAME, document_type=result.get("documentType") or "OTHER", title=result.get("title") or document.name, issuer=result.get("issuer"), document_number=result.get("documentNumber"), issue_date=parse_date(result.get("issueDate") or ""), expiration_date=parse_date(result.get("expirationDate") or ""), summary=result.get("summary"), confidence=float(result.get("confidence") or 0), raw_text=(result.get("rawText") if STORE_RAW else compact(result.get("rawText") or "", 1000)), metadata_json=result.get("metadata") or {}, contract_data=result.get("contract") or {}, normalized_data={k: v for k, v in result.items() if k != "rawText"}, status=("ready" if float(result.get("confidence") or 0) >= 0.62 and not (result.get("metadata") or {}).get("manualReviewRequired") else "needs_review"), version_number=version.version_number, is_current=True)
+        row = DocumentIntelligence(user_id=user_id, document_id=document.id, provider=result.get("metadata", {}).get("provider") or PROVIDER_NAME, document_type=result.get("documentType") or "OTHER", title=result.get("title") or document.name, issuer=result.get("issuer"), document_number=result.get("documentNumber"), issue_date=parse_date(result.get("issueDate") or ""), expiration_date=parse_date(result.get("expirationDate") or ""), summary=result.get("summary"), confidence=float(result.get("confidence") or 0), raw_text=stored_raw_text(result), metadata_json=result.get("metadata") or {}, contract_data=result.get("contract") or {}, normalized_data={k: v for k, v in result.items() if k != "rawText"}, status=("ready" if float(result.get("confidence") or 0) >= 0.62 and not (result.get("metadata") or {}).get("manualReviewRequired") else "needs_review"), version_number=version.version_number, is_current=True)
         db.session.add(row)
         db.session.flush()
         for p in result.get("parties", [])[:30]:

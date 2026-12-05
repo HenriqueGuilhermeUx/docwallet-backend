@@ -54,3 +54,5 @@ jobs:
         run: python tests/test_workspace_routes.py
       - name: NexOffice bridge smoke
         run: python tests/test_nexoffice_bridge.py
+      - name: Identity docs never keep OCR text
+        run: python tests/test_identity_raw_text.py
