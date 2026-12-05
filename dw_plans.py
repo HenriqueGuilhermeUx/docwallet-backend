@@ -57,13 +57,13 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "monthly": 4990,
         "annual": 49900,
         "seats": 1,
-        "limits": {"documents": None, "signatures": 30, "icp": 5, "whatsapp": 300},
+        "limits": {"documents": None, "signatures": 30, "icp": 10, "whatsapp": 300},
         "features": {"whatsapp": True, "workspace": False, "expenses": False},
         "highlights": [
             "Documentos ilimitados",
             "DocWallet no seu WhatsApp (300 mensagens/mês)",
             "30 assinaturas eletrônicas por mês",
-            "5 assinaturas ICP-Brasil por mês",
+            "10 assinaturas ICP-Brasil por mês",
             "Lembretes automáticos de assinatura",
             "Pendências e vencimentos com IA",
         ],
@@ -78,7 +78,7 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "extra_seat_monthly": 1490,
         "extra_seat_annual": 14900,
         "max_seats": 200,
-        "limits": {"documents": None, "signatures": 100, "icp": 20, "whatsapp": 1500},
+        "limits": {"documents": None, "signatures": 100, "icp": 40, "whatsapp": 1500},
         "per_extra_seat": {"signatures": 10, "whatsapp": 150},
         "features": {"whatsapp": True, "workspace": True, "expenses": True},
         "highlights": [
@@ -86,7 +86,7 @@ CATALOG: Dict[str, Dict[str, Any]] = {
             "Equipe envia comprovantes pelo WhatsApp",
             "Aprovação de despesas, orçamento de viagem e relatório",
             "100 assinaturas eletrônicas por mês",
-            "20 assinaturas ICP-Brasil por mês",
+            "40 assinaturas ICP-Brasil por mês",
             "1.500 mensagens de WhatsApp por mês",
             "Painel do gestor e projetos",
         ],
@@ -125,7 +125,7 @@ CATALOG: Dict[str, Dict[str, Any]] = {
 
 PACKS: Dict[str, Dict[str, Any]] = {
     "pack_signatures_20": {"kind": "signatures", "amount": 20, "price": 1990, "label": "+20 assinaturas eletrônicas"},
-    "pack_icp_10": {"kind": "icp", "amount": 10, "price": 2490, "label": "+10 assinaturas ICP-Brasil"},
+    "pack_icp_10": {"kind": "icp", "amount": 10, "price": 990, "label": "+10 assinaturas ICP-Brasil"},
     "pack_whatsapp_500": {"kind": "whatsapp", "amount": 500, "price": 2990, "label": "+500 mensagens de WhatsApp"},
 }
 

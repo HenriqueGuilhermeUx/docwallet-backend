@@ -169,6 +169,6 @@ res = client.post("/api/payments/intent", headers=owner_h, json={"product_type":
 assert res.status_code == 201, res.get_json()
 assert res.get_json()["payment"]["amount_cents"] == 9990 + 3 * 1490
 res = client.post("/api/payments/intent", headers=owner_h, json={"product_type": "pack_icp_10", "method": "pix"})
-assert res.get_json()["payment"]["amount_cents"] == 2490
+assert res.get_json()["payment"]["amount_cents"] == 990
 
 print("DocWallet plans: OK")
