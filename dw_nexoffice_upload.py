@@ -19,6 +19,8 @@ def install_nexoffice_upload_bridge(app, db, User, Document, fail, log):
     from sqlalchemy import text
     from werkzeug.utils import secure_filename
 
+    from dw_filesafety import safe_mimetype
+
     enabled = os.environ.get("NEXOFFICE_BRIDGE_ENABLED", "true").lower() == "true"
     service_key = os.environ.get("NEXOFFICE_SERVICE_KEY", "").strip()
     homolog_auto_link = os.environ.get("NEXOFFICE_HOMOLOG_AUTO_LINK", "false").lower() == "true"
@@ -247,7 +249,7 @@ def install_nexoffice_upload_bridge(app, db, User, Document, fail, log):
             original_filename=original,
             stored_filename=stored_filename,
             file_path=str(file_path),
-            file_type=file.mimetype or "application/octet-stream",
+            file_type=safe_mimetype(stored_filename),
             file_size=file_size,
             file_hash=file_hash,
             doc_type=doc_type,

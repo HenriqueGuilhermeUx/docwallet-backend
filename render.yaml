@@ -34,15 +34,25 @@ services:
         value: DocFlow Workspace
       - key: DOCFLOW_EXTERNAL_INTEGRATIONS_ENABLED
         value: "false"
+      # ICP-Brasil (Lacuna) está ligado em produção pelo painel do Render.
+      # sync: false = o blueprint não sobrescreve o valor do painel.
       - key: ICP_SIGNATURE_ENABLED
-        value: "false"
+        sync: false
       - key: ICP_SIGNATURE_PROVIDER
-        value: pending_provider
+        sync: false
       - key: ICP_SIGNATURE_MODE
-        value: external_provider
+        sync: false
       - key: ICP_SIGNATURE_PROVIDER_BASE_URL
-        value: ""
+        sync: false
+      - key: ICP_SIGNATURE_API_KEY
+        sync: false
       - key: NEXOFFICE_BRIDGE_ENABLED
         value: "true"
       - key: NEXOFFICE_CONNECT_TOKEN_TTL_SECONDS
         value: "600"
+      # Download: token por arquivo que expira (minutos).
+      - key: DOWNLOAD_TOKEN_TTL_MINUTES
+        value: "720"
+      # APKs antigos mandam a sessão em ?s=. Mude para "false" quando todos atualizarem.
+      - key: DOWNLOAD_ALLOW_LEGACY_SESSION_QUERY
+        value: "true"

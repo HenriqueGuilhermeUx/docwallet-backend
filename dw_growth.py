@@ -17,6 +17,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
     from flask import jsonify, request
     from sqlalchemy import text
     from werkzeug.utils import secure_filename
+    from dw_filesafety import safe_mimetype
 
     SEGMENTS = {
         "individual": {
@@ -652,7 +653,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
             original_filename=safe_original,
             stored_filename=stored_filename,
             file_path=str(file_path),
-            file_type=mime_type,
+            file_type=safe_mimetype(stored_filename),
             file_size=len(data),
             file_hash=file_hash,
             doc_type="other",
@@ -717,7 +718,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
             original_filename=safe_original,
             stored_filename=stored_filename,
             file_path=str(file_path),
-            file_type=mime_type,
+            file_type=safe_mimetype(stored_filename),
             file_size=len(data),
             file_hash=file_hash,
             doc_type="other",

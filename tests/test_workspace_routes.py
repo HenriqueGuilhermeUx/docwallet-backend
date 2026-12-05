@@ -21,6 +21,7 @@ required_routes = {
     "/api/workspaces/<workspace_id>/documents/<document_id>/context",
     "/api/workspaces/<workspace_id>/documents/<document_id>/suggest-context",
     "/api/workspaces/<workspace_id>/documents/<document_id>/download",
+    "/api/workspaces/<workspace_id>/documents/<document_id>/download-link",
     "/api/workspaces/<workspace_id>/dashboard",
 }
 

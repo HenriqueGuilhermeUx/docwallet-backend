@@ -1,4 +1,4 @@
-def install_workspace(app, db, Document, require_auth, fail, audit):
+def install_workspace(app, db, Document, require_auth, fail, audit, resolve_download_user=None):
     """Additive company workspace layer.
 
     Existing personal documents keep their original ownership and routes.
@@ -12,6 +12,8 @@ def install_workspace(app, db, Document, require_auth, fail, audit):
 
     from flask import jsonify, request, send_file
     from sqlalchemy import text
+
+    from dw_filesafety import make_download_token, safe_mimetype
 
     def now():
         return dt.datetime.utcnow()
@@ -522,12 +524,13 @@ def install_workspace(app, db, Document, require_auth, fail, audit):
                     'code': r['project_code'],
                 } if r['project_id'] else None),
                 'downloadUrl': f"/api/workspaces/{workspace_id}/documents/{r['id']}/download",
+                # Vale só para este arquivo, para este membro, e expira.
+                'fileUrl': f"/api/workspaces/{workspace_id}/documents/{r['id']}/download?dt="
+                + make_download_token(request.user.id, f"ws:{workspace_id}:doc:{r['id']}"),
             })
         return jsonify({'success': True, 'documents': output})
 
-    @app.get('/api/workspaces/<workspace_id>/documents/<document_id>/download')
-    @require_auth
-    def download_workspace_document(workspace_id, document_id):
+    def _download_workspace_document(workspace_id, document_id):
         _, error = require_member(workspace_id)
         if error:
             return error
@@ -543,7 +546,38 @@ def install_workspace(app, db, Document, require_auth, fail, audit):
         path = Path(row['file_path'])
         if not path.exists():
             return fail('Arquivo não encontrado no storage.', 404)
-        return send_file(path, as_attachment=True, download_name=row['original_filename'], mimetype=row['file_type'])
+        return send_file(path, as_attachment=True, download_name=row['original_filename'], mimetype=safe_mimetype(path.name))
+
+    @app.post('/api/workspaces/<workspace_id>/documents/<document_id>/download-link')
+    @require_auth
+    def workspace_document_download_link(workspace_id, document_id):
+        """Link temporário (só este arquivo) para abrir sem pôr a sessão na URL."""
+        _, error = require_member(workspace_id)
+        if error:
+            return error
+        row = db.session.execute(text("""
+            SELECT 1 FROM dw_workspace_documents
+             WHERE workspace_id = :w AND document_id = :d
+             LIMIT 1
+        """), {'w': workspace_id, 'd': document_id}).first()
+        if not row:
+            return fail('Documento não encontrado neste workspace.', 404)
+        token = make_download_token(request.user.id, f"ws:{workspace_id}:doc:{document_id}")
+        return jsonify({'success': True, 'url': f"/api/workspaces/{workspace_id}/documents/{document_id}/download?dt={token}"})
+
+    if resolve_download_user is None:
+        @app.get('/api/workspaces/<workspace_id>/documents/<document_id>/download')
+        @require_auth
+        def download_workspace_document(workspace_id, document_id):
+            return _download_workspace_document(workspace_id, document_id)
+    else:
+        @app.get('/api/workspaces/<workspace_id>/documents/<document_id>/download')
+        def download_workspace_document(workspace_id, document_id):
+            user = resolve_download_user(f"ws:{workspace_id}:doc:{document_id}")
+            if not user:
+                return fail('Token inválido ou ausente.', 401)
+            request.user = user
+            return _download_workspace_document(workspace_id, document_id)
 
     @app.delete('/api/workspaces/<workspace_id>/documents/<document_id>')
     @require_auth
