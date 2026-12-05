@@ -345,7 +345,9 @@ def install_signature_delivery(app, db, auth_required, fail, log):
     @app.post('/api/signatures/<request_id>/deliver')
     @auth_required
     def deliver_signature(request_id):
-        body = request.get_json(silent=True) or {}
+        return _deliver_core(request_id, request.get_json(silent=True) or {})
+
+    def _deliver_core(request_id, body):
         party_id = str(body.get('party_id') or '').strip()
         channel = str(body.get('channel') or '').strip().lower()
         reminder = bool(body.get('reminder'))
@@ -472,6 +474,24 @@ def install_signature_delivery(app, db, auth_required, fail, log):
             'messageId': result.get('id'),
             'signUrl': sign_url,
         })
+
+    def invite_party_for(user_id, request_id, party_id, channel, reminder=False):
+        """Envia convite/lembrete de assinatura fora de uma chamada HTTP (assistente do WhatsApp)."""
+        from types import SimpleNamespace
+        previous = getattr(request, 'user', None)
+        request.user = SimpleNamespace(id=user_id)
+        try:
+            response = _deliver_core(request_id, {'party_id': party_id, 'channel': channel, 'reminder': reminder})
+        finally:
+            request.user = previous
+        if isinstance(response, tuple):
+            response = response[0]
+        try:
+            return response.get_json(silent=True) or {}
+        except Exception:
+            return {}
+
+    app.extensions['docwallet_signature_invite'] = invite_party_for
 
     @app.post('/api/signatures/<request_id>/deliver-final')
     @auth_required
