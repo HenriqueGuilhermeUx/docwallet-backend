@@ -284,7 +284,16 @@ def install_payments(app, db, auth_required, fail, log):
     @app.get('/api/payments/products')
     def payment_products():
         catalog = dw_plans.public_catalog()
-        return jsonify({'success': True, 'plans': catalog['plans'], 'packs': catalog['packs']})
+        products = {
+            'document_storage': {'amount_cents': 0, 'label': 'Guardar e compartilhar documentos'},
+            'document_validation': {'amount_cents': 390, 'label': 'Validacao avancada de documento'},
+            'contract_validation': {'amount_cents': 790, 'label': 'Validacao avancada de contrato'},
+        }
+        for product in ('pro_monthly', 'pro_annual', 'team_monthly', 'team_annual'):
+            products[product] = {'amount_cents': dw_plans.price_cents(product), 'label': product_label(normalize_product(product))}
+        for pack_id, pack in dw_plans.PACKS.items():
+            products[pack_id] = {'amount_cents': pack['price'], 'label': pack['label']}
+        return jsonify({'success': True, 'products': products, 'plans': catalog['plans'], 'packs': catalog['packs']})
 
     @app.post('/api/payments/intent')
     @auth_required
