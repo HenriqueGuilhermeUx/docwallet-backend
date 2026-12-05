@@ -253,6 +253,8 @@ def install_expenses(app, db, Document, auth_required, fail, log):
         try:
             with urllib.request.urlopen(req, timeout=15) as response:
                 response.read()
+            import dw_plans
+            dw_plans.record_whatsapp_out(destination)
             return True
         except Exception as exc:
             try:

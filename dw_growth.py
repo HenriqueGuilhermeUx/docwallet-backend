@@ -70,32 +70,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
         },
     }
 
-    PLANS = {
-        "free": {
-            "name": "Grátis",
-            "amountCents": 0,
-            "audience": "Pessoa física e teste",
-            "features": ["Inbox de documentos", "Organização e busca", "Compartilhamento", "Modelos de contrato"],
-        },
-        "pro": {
-            "name": "Pro",
-            "amountCents": 4990,
-            "audience": "Profissionais e pequenos negócios",
-            "features": ["Inbox inteligente", "Intelligence", "Contratos e assinaturas", "Pendências e alertas", "WhatsApp no fluxo"],
-        },
-        "team": {
-            "name": "Equipe",
-            "amountCents": 9990,
-            "audience": "Equipes e operações",
-            "features": ["Tudo do Pro", "Usuários", "Projetos e missões", "Painel do gestor", "Contexto por responsável"],
-        },
-        "business": {
-            "name": "Business",
-            "amountCents": None,
-            "audience": "Operações sob medida",
-            "features": ["Tudo do Equipe", "DocFlow", "Integrações", "API", "Configuração por processo"],
-        },
-    }
+    # Planos, preços e limites ficam em dw_plans.py.
 
     upload_dir = Path(os.environ.get("UPLOAD_DIR", Path(__file__).resolve().parent / "uploads")).resolve()
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -327,35 +302,41 @@ def install_growth(app, db, Document, auth_required, fail, log):
 
     @app.get("/api/plans")
     def list_plans():
+        import dw_plans
+        catalog = dw_plans.public_catalog()
         return jsonify({
             "success": True,
             "billing": {
                 "currency": "BRL",
                 "interval": "month",
                 "automaticRenewal": False,
-                "note": "Planos pagos usam renovação mensal. Renovação automática será habilitada quando o provedor recorrente estiver conectado.",
+                "trialDays": catalog["trialDays"],
+                "note": "Pagamento por Pix, mensal ou anual. Avisamos antes de vencer.",
             },
-            "plans": [{"id": key, **value} for key, value in PLANS.items()],
+            "plans": catalog["plans"],
+            "packs": catalog["packs"],
         })
 
     @app.get("/api/subscription")
     @auth_required
     def get_subscription():
+        import dw_plans
         row = refresh_expired_subscription(request.user.id)
-        plan = request.user.plan or "free"
-        if row:
-            plan = row["plan"] if row["status"] == "active" else (request.user.plan or "free")
+        summary = dw_plans.usage_summary(request.user.id)
+        plan = summary["plan"]
         return jsonify({
             "success": True,
             "subscription": {
                 "plan": plan,
-                "status": row["status"] if row else ("active" if plan != "free" else "free"),
+                "source": summary["source"],
+                "status": row["status"] if row and summary["source"] == "paid" else summary["source"],
                 "provider": row["provider"] if row else None,
                 "providerRef": row["provider_ref"] if row else None,
                 "currentPeriodStart": iso(row["current_period_start"]) if row else None,
-                "currentPeriodEnd": iso(row["current_period_end"]) if row else None,
+                "currentPeriodEnd": summary["until"] or (iso(row["current_period_end"]) if row else None),
             },
-            "plan": PLANS.get(plan, PLANS["free"]),
+            "usage": summary,
+            "plan": next((p for p in dw_plans.public_catalog()["plans"] if p["id"] == plan), None),
         })
 
     @app.get("/api/inbox/whatsapp/status")
@@ -386,6 +367,8 @@ def install_growth(app, db, Document, auth_required, fail, log):
     @app.post("/api/inbox/whatsapp/link-code")
     @auth_required
     def create_whatsapp_link_code():
+        import dw_plans
+        dw_plans.require_feature(request.user.id, "whatsapp")
         business_display_number = gupshup_display_number or whatsapp_display_number
         if not business_display_number:
             return fail("O número oficial do WhatsApp DocWallet ainda não está configurado.", 503)
@@ -802,6 +785,15 @@ def install_growth(app, db, Document, auth_required, fail, log):
             command = "link" if match else "other"
             status = "linked" if linked_user else "ignored_text"
 
+            if current_user and not match:
+                import dw_plans
+                allowed, limit_exc = dw_plans.whatsapp_allowed(current_user)
+                if not allowed:
+                    record_inbound(external_id, phone, current_user, message_type, "plan_blocked",
+                                   metadata={"kind": limit_exc.kind}, provider="gupshup")
+                    dw_plans.whatsapp_limit_notice(current_user, phone, limit_exc)
+                    return "", 200
+
             handled = False
             if not match and current_user:
                 expense_handler = app.extensions.get("docwallet_expense_handle_text")
@@ -881,6 +873,14 @@ def install_growth(app, db, Document, auth_required, fail, log):
                     unlinked_handler(phone)
                 except Exception:
                     db.session.rollback()
+            return "", 200
+
+        import dw_plans
+        allowed, limit_exc = dw_plans.whatsapp_allowed(user_id)
+        if not allowed:
+            record_inbound(external_id, phone, user_id, normalized_type, "plan_blocked",
+                           metadata={"kind": limit_exc.kind}, provider="gupshup")
+            dw_plans.whatsapp_limit_notice(user_id, phone, limit_exc)
             return "", 200
 
         record_inbound(external_id, phone, user_id, normalized_type, "processing", provider="gupshup")
@@ -981,6 +981,12 @@ def install_growth(app, db, Document, auth_required, fail, log):
             user_id = linked_user_for_phone(phone)
             if not user_id:
                 record_inbound(external_id, phone, None, message_type, "unlinked_phone")
+                continue
+
+            import dw_plans
+            allowed, limit_exc = dw_plans.whatsapp_allowed(user_id)
+            if not allowed:
+                record_inbound(external_id, phone, user_id, message_type, "plan_blocked")
                 continue
 
             record_inbound(external_id, phone, user_id, message_type, "processing")

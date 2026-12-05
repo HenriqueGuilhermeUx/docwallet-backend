@@ -259,6 +259,8 @@ def install_sign(app, db, auth_required, fail, log):
             return fail('Conteúdo do contrato é obrigatório.', 400)
         if len(parties) < 1:
             return fail('Informe pelo menos uma parte para assinatura.', 400)
+        import dw_plans
+        dw_plans.consume(request.user.id, 'signatures')  # entra na mesma transação
         req = SignatureRequest(user_id=request.user.id, title=title[:240], contract_content=content, content_hash=hash_text(content))
         db.session.add(req)
         db.session.flush()

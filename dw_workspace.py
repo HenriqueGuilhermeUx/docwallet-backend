@@ -137,6 +137,8 @@ def install_workspace(app, db, Document, require_auth, fail, audit, resolve_down
         name = clean(body.get('name'), 180)
         if not name:
             return fail('Informe o nome da empresa ou equipe.', 400)
+        import dw_plans
+        dw_plans.require_feature(request.user.id, 'workspace')
 
         workspace_id = str(uuid.uuid4())
         created_at = now()
@@ -206,6 +208,11 @@ def install_workspace(app, db, Document, require_auth, fail, audit, resolve_down
         """), {'email': email}).mappings().first()
         if not user:
             return fail('Esse usuário ainda precisa criar uma conta no DocWallet.', 404)
+
+        import dw_plans
+        owner = db.session.execute(text('SELECT owner_user_id FROM dw_workspaces WHERE id = :w'), {'w': workspace_id}).first()
+        if owner:
+            dw_plans.check_seat(owner[0], user['id'])
 
         existing = db.session.execute(text("""
             SELECT role FROM dw_workspace_members WHERE workspace_id = :w AND user_id = :u

@@ -25,7 +25,7 @@ jobs:
           python-version: "3.11"
       - run: pip install -r requirements.txt
       - name: Syntax check
-        run: python -m py_compile app.py dw_filesafety.py dw_nexoffice.py nexoffice_patch.py dw_signed_document.py dw_signature_delivery.py dw_workspace.py dw_growth.py dw_expenses.py dw_whatsapp_assistant.py dw_payments.py pay_patch.py docflow_patch.py
+        run: python -m py_compile app.py dw_filesafety.py dw_plans.py dw_nexoffice.py nexoffice_patch.py dw_signed_document.py dw_signature_delivery.py dw_workspace.py dw_growth.py dw_expenses.py dw_whatsapp_assistant.py dw_payments.py pay_patch.py docflow_patch.py
       - name: Patches are already baked into the code (no runtime rewrite)
         run: |
           for f in fix_sqlalchemy cors_patch link_patch pay_patch paid_cert_patch sign_patch intelligence_patch docflow_patch icp_signature_patch review_user_patch nexoffice_patch; do
@@ -58,3 +58,5 @@ jobs:
         run: python tests/test_identity_raw_text.py
       - name: File safety (download tokens, MIME, login limit, review user)
         run: python tests/test_file_safety.py
+      - name: Plans, quotas and limits
+        run: python tests/test_plans.py

@@ -153,6 +153,8 @@ def install_whatsapp_assistant(app, db, auth_required, fail, log, Contract=None,
         try:
             with urllib.request.urlopen(req, timeout=15) as response:
                 response.read()
+            import dw_plans
+            dw_plans.record_whatsapp_out(destination)  # cada resposta tem custo na Meta
             return True
         except Exception as exc:
             try:

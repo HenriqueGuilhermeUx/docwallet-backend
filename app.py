@@ -1000,6 +1000,8 @@ def upload_document():
     if not extension_allowed(file.filename):
         return error_response("Formato não suportado. Use PDF, JPG, PNG ou TXT.")
 
+    dw_plans.check_documents(request.user.id)  # plano Grátis: até 50 documentos
+
     name = (request.form.get("name") or file.filename).strip()
     doc_type = (request.form.get("type") or "other").strip()
     category = (request.form.get("category") or "other").strip()
@@ -1368,6 +1370,12 @@ _dw_install_links(app, db, Document, require_auth, error_response, audit)
 from dw_payments import install_payments as _dw_install_pay
 _dw_install_pay(app, db, require_auth, error_response, audit)
 # END_DW_PAY_INSTALL
+
+# BEGIN_DW_PLANS_INSTALL
+import dw_plans
+from dw_plans import install_plans as _dw_install_plans
+_dw_install_plans(app, db, require_auth, error_response, audit)
+# END_DW_PLANS_INSTALL
 
 
 # BEGIN_DW_PAID_CERT_INSTALL
