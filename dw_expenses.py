@@ -253,6 +253,8 @@ def install_expenses(app, db, Document, auth_required, fail, log):
         try:
             with urllib.request.urlopen(req, timeout=15) as response:
                 response.read()
+            import dw_plans
+            dw_plans.record_whatsapp_out(destination)
             return True
         except Exception as exc:
             try:
@@ -1197,6 +1199,30 @@ def install_expenses(app, db, Document, auth_required, fail, log):
         """), {"id": expense_id}).mappings().first()
         return jsonify({"success": True, "expense": expense_payload(updated)})
 
+    def attach_document_as_expense(document, user_id, phone, workspace_id, keep_capturing=True):
+        """Transforma um documento já salvo em despesa da empresa (pergunta do assistente).
+
+        Depois disso, os próximos arquivos dos próximos minutos vão direto para a
+        mesma empresa (modo despesa), sem perguntar de novo.
+        """
+        if not workspace_role(workspace_id, user_id):
+            return None
+        existing = db.session.execute(text(
+            "SELECT id FROM dw_expense_submissions WHERE document_id = :d LIMIT 1"
+        ), {"d": document.id}).first()
+        if existing:
+            row = db.session.execute(text("""
+                SELECT e.*, w.name AS workspace_name FROM dw_expense_submissions e
+                  LEFT JOIN dw_workspaces w ON w.id = e.workspace_id WHERE e.id = :id
+            """), {"id": existing[0]}).mappings().first()
+        else:
+            row = create_expense(document, user_id, workspace_id, "", "whatsapp_gupshup")
+        if keep_capturing and row:
+            set_flow(user_id, phone, "capture", workspace_id, {"workspaceName": row["workspace_name"]})
+        return row
+
+    app.extensions["docwallet_expense_workspaces"] = active_workspaces
+    app.extensions["docwallet_expense_attach"] = attach_document_as_expense
     app.extensions["docwallet_expense_handle_text"] = handle_whatsapp_text
     app.extensions["docwallet_expense_ingest"] = ingest_whatsapp_document
     print("DocWallet WhatsApp Expenses installed.")
