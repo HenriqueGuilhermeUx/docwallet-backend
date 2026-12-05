@@ -14,10 +14,11 @@ text = text.replace(
 # PostgreSQL/SSL connections can be dropped transiently by the platform/database.
 # Test pooled connections before reuse and recycle them periodically so a stale
 # socket does not turn a valid authenticated request into an intermittent 500.
-text = text.replace(
-    'from sqlalchemy import text',
-    'from sqlalchemy import text\nfrom sqlalchemy.exc import OperationalError',
-)
+if 'from sqlalchemy.exc import OperationalError' not in text:
+    text = text.replace(
+        'from sqlalchemy import text',
+        'from sqlalchemy import text\nfrom sqlalchemy.exc import OperationalError',
+    )
 text = text.replace(
     'app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False\napp.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024',
     'app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False\napp.config["SQLALCHEMY_ENGINE_OPTIONS"] = {\n    "pool_pre_ping": True,\n    "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE_SECONDS", "300")),\n}\napp.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024',

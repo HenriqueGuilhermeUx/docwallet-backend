@@ -25,6 +25,7 @@ from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from werkzeug.utils import secure_filename
 
 try:
@@ -35,8 +36,14 @@ except Exception:  # pragma: no cover
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
-UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", BASE_DIR / "uploads")).resolve()
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+_REQUESTED_UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", BASE_DIR / "uploads")).resolve()
+try:
+    _REQUESTED_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR = _REQUESTED_UPLOAD_DIR
+except OSError as exc:
+    UPLOAD_DIR = (BASE_DIR / "uploads").resolve()
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"DocWallet storage fallback active: requested={_REQUESTED_UPLOAD_DIR} fallback={UPLOAD_DIR} error={type(exc).__name__}")
 
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "25"))
 ALLOWED_EXTENSIONS = {"pdf", "png", "jpg", "jpeg", "txt"}
@@ -67,18 +74,43 @@ DOCWALLET_NATIVE_SYMBOL = os.environ.get("DOCWALLET_NATIVE_SYMBOL", "POL")
 DOCWALLET_REQUIRE_ONCHAIN_VERIFY = os.environ.get("DOCWALLET_REQUIRE_ONCHAIN_VERIFY", "true").lower() == "true"
 DOCWALLET_ALLOW_UNVERIFIED_TX = os.environ.get("DOCWALLET_ALLOW_UNVERIFIED_TX", "false").lower() == "true"
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+# BEGIN_DW_COMPACT_DB_SWITCH
+_USE_COMPACT_DATABASE = os.environ.get("USE_COMPACT_DATABASE", "false").lower() == "true"
+DATABASE_URL = (
+    os.environ.get("TARGET_DATABASE_URL")
+    if _USE_COMPACT_DATABASE and os.environ.get("TARGET_DATABASE_URL")
+    else os.environ.get("DATABASE_URL")
+)
+# END_DW_COMPACT_DB_SWITCH
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 app = Flask(__name__)
 app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL or f"sqlite:///{BASE_DIR / 'docwallet.db'}"
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+    "pool_pre_ping": True,
+    "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE_SECONDS", "300")),
+}
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 
 CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "*")
-origins = "*" if CORS_ORIGINS == "*" else [item.strip() for item in CORS_ORIGINS.split(",") if item.strip()]
-CORS(app, resources={r"/api/*": {"origins": origins}})
+if CORS_ORIGINS == "*":
+    origins = "*"
+else:
+    origins = [item.strip() for item in CORS_ORIGINS.split(",") if item.strip()]
+    # Capacitor/Android app origins. Without these, the APK WebView can fail with
+    # "Failed to fetch" even when the backend is online.
+    for app_origin in [
+        "https://localhost",
+        "http://localhost",
+        "capacitor://localhost",
+        "ionic://localhost",
+        "https://docwallet.netlify.app",
+    ]:
+        if app_origin not in origins:
+            origins.append(app_origin)
+CORS(app, resources={r"/api/*": {"origins": origins}}, supports_credentials=False)
 
 db = SQLAlchemy(app)
 
@@ -165,7 +197,7 @@ class AuditLog(db.Model):
     action = db.Column(db.String(120), nullable=False)
     resource_type = db.Column(db.String(80), nullable=True)
     resource_id = db.Column(db.String(80), nullable=True)
-    metadata = db.Column(db.JSON, nullable=True)
+    details = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=dt.datetime.utcnow, nullable=False)
 
 
@@ -212,22 +244,50 @@ def decode_token(token: str) -> Dict[str, Any]:
     return jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
 
 
+class TransientDatabaseError(Exception):
+    pass
+
+
+def _reset_db_session():
+    try:
+        db.session.remove()
+    except Exception:
+        pass
+
+
 def current_user_from_request() -> Optional[User]:
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
-        return None
+        query_session = request.args.get("s") or ""
+        if query_session:
+            auth = "Bearer " + query_session
+        else:
+            return None
     token = auth.replace("Bearer ", "", 1).strip()
     try:
         payload = decode_token(token)
     except Exception:
         return None
-    return db.session.get(User, payload.get("sub"))
+
+    user_id = payload.get("sub")
+    try:
+        return db.session.get(User, user_id)
+    except OperationalError:
+        _reset_db_session()
+        try:
+            return db.session.get(User, user_id)
+        except OperationalError as exc:
+            _reset_db_session()
+            raise TransientDatabaseError() from exc
 
 
 def require_auth(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        user = current_user_from_request()
+        try:
+            user = current_user_from_request()
+        except TransientDatabaseError:
+            return error_response("Banco temporariamente indisponível. Tente novamente em instantes.", 503)
         if not user:
             return error_response("Token inválido ou ausente.", 401)
         request.user = user
@@ -341,7 +401,7 @@ def audit(action: str, user_id: Optional[str] = None, resource_type: Optional[st
             action=action,
             resource_type=resource_type,
             resource_id=resource_id,
-            metadata=metadata or {},
+            details=metadata or {},
         )
         db.session.add(log)
         db.session.commit()
@@ -1181,6 +1241,149 @@ def not_found(_):
 def internal_error(exc):
     db.session.rollback()
     return error_response("Erro interno do servidor.", 500, {"detail": str(exc) if os.environ.get("FLASK_DEBUG") else None})
+
+
+# BEGIN_DW_BRIDGE_INSTALL
+from dw_bridge import install_bridge as _dw_install_bridge
+_dw_install_bridge(app, db, User, hash_password, create_token, user_to_dict, error_response, audit)
+# END_DW_BRIDGE_INSTALL
+
+
+# BEGIN_DW_LINKS_INSTALL
+from dw_links import install_links as _dw_install_links
+_dw_install_links(app, db, Document, require_auth, error_response, audit)
+# END_DW_LINKS_INSTALL
+
+
+# BEGIN_DW_PAY_INSTALL
+from dw_payments import install_payments as _dw_install_pay
+_dw_install_pay(app, db, require_auth, error_response, audit)
+# END_DW_PAY_INSTALL
+
+
+# BEGIN_DW_PAID_CERT_INSTALL
+from dw_paid_cert import install_paid_certificates as _dw_install_paid_certificates
+_dw_install_paid_certificates(app, db, require_auth, error_response, audit, Certificate, certificate_to_dict, create_certificate_id, normalize_hash)
+# END_DW_PAID_CERT_INSTALL
+
+
+# BEGIN_DW_SIGN_INSTALL
+from dw_sign import install_sign as _dw_install_sign
+_dw_install_sign(app, db, require_auth, error_response, audit)
+# END_DW_SIGN_INSTALL
+
+# BEGIN_DW_SIGNATURE_DELIVERY_INSTALL
+from dw_signature_delivery import install_signature_delivery as _dw_install_signature_delivery
+_dw_install_signature_delivery(app, db, require_auth, error_response, audit)
+# END_DW_SIGNATURE_DELIVERY_INSTALL
+
+# BEGIN_DW_SIGNATURE_IDENTITY_INSTALL
+from dw_signature_identity import install_signature_identity as _dw_install_signature_identity
+_dw_install_signature_identity(app, db, error_response, audit)
+# END_DW_SIGNATURE_IDENTITY_INSTALL
+
+# BEGIN_DW_SIGNED_DOCUMENT_INSTALL
+from dw_signed_document import install_signed_document as _dw_install_signed_document
+_dw_install_signed_document(app, db, require_auth, error_response, audit)
+# END_DW_SIGNED_DOCUMENT_INSTALL
+
+
+
+
+
+# BEGIN_DW_INTELLIGENCE_INSTALL
+from dw_intelligence import install_intelligence as _dw_install_intelligence
+_dw_install_intelligence(app, db, Document, require_auth, error_response, audit)
+# END_DW_INTELLIGENCE_INSTALL
+
+
+# BEGIN_DW_DOCFLOW_INSTALL
+from dw_docflow import install_docflow as _dw_install_docflow
+_dw_install_docflow(app, db, Document, require_auth, error_response, audit)
+# END_DW_DOCFLOW_INSTALL
+
+# BEGIN_DW_DOCFLOW_SIGN_BRIDGE_INSTALL
+from dw_docflow_sign_bridge import install_docflow_sign_bridge as _dw_install_docflow_sign_bridge
+_dw_install_docflow_sign_bridge(app, db, require_auth, error_response, audit)
+# END_DW_DOCFLOW_SIGN_BRIDGE_INSTALL
+
+# BEGIN_DW_WORKSPACE_INSTALL
+from dw_workspace import install_workspace as _dw_install_workspace
+_dw_install_workspace(app, db, Document, require_auth, error_response, audit)
+# END_DW_WORKSPACE_INSTALL
+
+# BEGIN_DW_GROWTH_INSTALL
+from dw_growth import install_growth as _dw_install_growth
+_dw_install_growth(app, db, Document, require_auth, error_response, audit)
+# END_DW_GROWTH_INSTALL
+
+# BEGIN_DW_EXPENSES_INSTALL
+from dw_expenses import install_expenses as _dw_install_expenses
+_dw_install_expenses(app, db, Document, require_auth, error_response, audit)
+# END_DW_EXPENSES_INSTALL
+
+# BEGIN_DW_WHATSAPP_ASSISTANT_INSTALL
+from dw_whatsapp_assistant import install_whatsapp_assistant as _dw_install_whatsapp_assistant
+_dw_install_whatsapp_assistant(app, db, require_auth, error_response, audit, Contract, generate_contract_content)
+# END_DW_WHATSAPP_ASSISTANT_INSTALL
+
+
+
+
+
+
+
+
+# BEGIN_DW_ICP_SIGNATURE_INSTALL
+from dw_icp_signature import install_icp_signature as _dw_install_icp_signature
+_dw_install_icp_signature(app, db, require_auth, error_response, audit)
+# END_DW_ICP_SIGNATURE_INSTALL
+
+
+# BEGIN_DW_REVIEW_USER
+@app.get('/api/review/ensure-google-user')
+@app.post('/api/review/ensure-google-user')
+def _dw_ensure_google_review_user():
+    import os as _os
+    secret = (_os.environ.get('DOCWALLET_REVIEW_SETUP_SECRET') or '').strip()
+    provided = (__import__('flask').request.headers.get('X-Setup-Secret') or __import__('flask').request.args.get('secret') or '').strip()
+    if secret and provided != secret:
+        return error_response('Acesso negado.', 403)
+
+    email = (_os.environ.get('DOCWALLET_REVIEW_EMAIL') or 'google.review@docwallet.app').strip().lower()
+    password = _os.environ.get('DOCWALLET_REVIEW_PASSWORD') or 'DocWalletReview@2026'
+    name = _os.environ.get('DOCWALLET_REVIEW_NAME') or 'Google Play Reviewer'
+
+    user = User.query.filter_by(email=email).first()
+    if user:
+        user.name = name
+        user.password_hash = hash_password(password)
+        user.plan = user.plan or 'free'
+    else:
+        user = User(name=name, email=email, password_hash=hash_password(password), plan='free')
+        db.session.add(user)
+    db.session.commit()
+    audit('review.google_user_ready', user.id, 'user', user.id)
+    return jsonify({'success': True, 'user': user_to_dict(user), 'email': email})
+# END_DW_REVIEW_USER
+
+
+# BEGIN_DW_NEXOFFICE_INSTALL
+from dw_nexoffice import install_nexoffice_bridge as _dw_install_nexoffice_bridge
+_dw_install_nexoffice_bridge(app, db, User, Document, require_auth, error_response, audit)
+# END_DW_NEXOFFICE_INSTALL
+
+# BEGIN_DW_NEXOFFICE_SIGNATURE_MODES_INSTALL
+from dw_nexoffice_signature_modes import install_nexoffice_signature_modes as _dw_install_nexoffice_signature_modes
+_dw_install_nexoffice_signature_modes(app, db, User, error_response, audit)
+# END_DW_NEXOFFICE_SIGNATURE_MODES_INSTALL
+
+# BEGIN_DW_NEXOFFICE_UPLOAD_INSTALL
+from dw_nexoffice_upload import install_nexoffice_upload_bridge as _dw_install_nexoffice_upload_bridge
+_dw_install_nexoffice_upload_bridge(app, db, User, Document, error_response, audit)
+# END_DW_NEXOFFICE_UPLOAD_INSTALL
+
+
 
 
 if __name__ == "__main__":
