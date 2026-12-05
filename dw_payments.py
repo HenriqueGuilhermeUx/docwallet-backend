@@ -39,42 +39,86 @@ def install_payments(app, db, auth_required, fail, log):
             )
         """))
         db.session.commit()
+        try:
+            db.session.execute(text("ALTER TABLE dw_subscriptions ADD COLUMN seats INTEGER"))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()  # coluna já existe
 
-    def normalize_product(product_type):
+    import dw_plans
+
+    # Plano: pro_monthly, pro_annual, team_monthly:<usuários>, team_annual:<usuários>.
+    # Pacotes: pack_signatures_20, pack_icp_10, pack_whatsapp_500.
+    # Avulsos antigos: document, contract.
+    PERIOD_DAYS = {'monthly': 30, 'annual': 365}
+
+    def normalize_product(product_type, seats=None):
         value = (product_type or '').strip().lower()
         aliases = {
             'document_validation': 'document',
             'contract_validation': 'contract',
-            'pro_monthly': 'pro',
-            'team_monthly': 'team',
+            'pro': 'pro_monthly',
+            'team': 'team_monthly',
         }
-        return aliases.get(value, value)
+        value = aliases.get(value, value)
+        base, _, seat_part = value.partition(':')
+        if base.startswith('team_'):
+            return f"{base}:{dw_plans.normalize_seats(seats or seat_part or None)}"
+        return base
+
+    def split_product(product_type):
+        """('team', 'monthly', 8) / ('pro', 'annual', 1) / (None, None, None)."""
+        base, _, seat_part = (product_type or '').partition(':')
+        plan, _, cycle = base.partition('_')
+        if plan in ('pro', 'team') and cycle in PERIOD_DAYS:
+            seats = dw_plans.normalize_seats(seat_part or None) if plan == 'team' else 1
+            return plan, cycle, seats
+        return None, None, None
 
     def price_for(product_type):
-        product_type = normalize_product(product_type)
         if product_type == 'contract':
             return 790
-        if product_type == 'pro':
-            return 4990
-        if product_type == 'team':
-            return 9990
         if product_type == 'document':
             return 390
-        raise ValueError('Produto de pagamento inválido.')
+        base, _, seat_part = product_type.partition(':')
+        return dw_plans.price_cents(base, int(seat_part) if seat_part else None)
 
     def product_label(product_type):
-        product_type = normalize_product(product_type)
         if product_type == 'contract':
             return 'Contrato DocWallet com assinatura e hash'
-        if product_type == 'pro':
-            return 'Plano Pro DocWallet - 30 dias'
-        if product_type == 'team':
-            return 'Plano Equipe DocWallet - 30 dias'
-        return 'Validacao de documento DocWallet'
+        if product_type == 'document':
+            return 'Validacao de documento DocWallet'
+        if product_type in dw_plans.PACKS:
+            return 'DocWallet ' + dw_plans.PACKS[product_type]['label']
+        plan, cycle, seats = split_product(product_type)
+        if plan == 'pro':
+            return 'DocWallet Pro - ' + ('12 meses' if cycle == 'annual' else '30 dias')
+        if plan == 'team':
+            return f"DocWallet Equipe ({seats} usuários) - " + ('12 meses' if cycle == 'annual' else '30 dias')
+        return 'DocWallet'
+
+    def grant_pack_if_paid(item):
+        pack = dw_plans.PACKS.get(item.product_type)
+        if item.status != 'paid' or not pack:
+            return False
+        done = db.session.execute(text('SELECT 1 FROM dw_plan_credit_grants WHERE payment_id = :p'), {'p': item.id}).first()
+        if done:
+            return False
+        account, _ = dw_plans.account_for(item.user_id)
+        db.session.execute(text("""
+            INSERT INTO dw_plan_credit_grants (payment_id, account_id, kind, amount, created_at)
+            VALUES (:p, :a, :k, :n, :now)
+        """), {'p': item.id, 'a': account, 'k': pack['kind'], 'n': pack['amount'], 'now': dt.datetime.utcnow()})
+        dw_plans.add_credits(account, pack['kind'], pack['amount'])
+        db.session.commit()
+        log('plan.pack_granted', item.user_id, 'payment', item.id, {'pack': item.product_type, 'account': account})
+        return True
 
     def activate_plan_if_paid(item):
-        product = normalize_product(item.product_type)
-        if item.status != 'paid' or product not in ('pro', 'team'):
+        if grant_pack_if_paid(item):
+            return True
+        product, cycle, seats = split_product(item.product_type)
+        if item.status != 'paid' or not product:
             return False
 
         existing = db.session.execute(text("""
@@ -96,10 +140,21 @@ def install_payments(app, db, auth_required, fail, log):
                 existing_end = dt.datetime.fromisoformat(existing_end.rstrip('Z'))
             except ValueError:
                 existing_end = None
-        if existing_end and existing_end > now:
+        # Renovação do mesmo plano soma ao período que falta; troca de plano vale já.
+        if existing_end and existing_end > now and existing and existing['plan'] == product and existing['status'] == 'active':
             start = existing_end
-        end = start + dt.timedelta(days=30)
+        end = start + dt.timedelta(days=PERIOD_DAYS[cycle])
 
+        params = {
+            'plan': product,
+            'provider': item.provider or 'woovi',
+            'provider_ref': activation_ref,
+            'period_start': start,
+            'period_end': end,
+            'seats': seats,
+            'now': now,
+            'u': item.user_id,
+        }
         if existing:
             db.session.execute(text("""
                 UPDATE dw_subscriptions
@@ -109,35 +164,20 @@ def install_payments(app, db, auth_required, fail, log):
                        provider_ref = :provider_ref,
                        current_period_start = :period_start,
                        current_period_end = :period_end,
+                       seats = :seats,
                        updated_at = :now
                  WHERE user_id = :u
-            """), {
-                'plan': product,
-                'provider': item.provider or 'woovi',
-                'provider_ref': activation_ref,
-                'period_start': start,
-                'period_end': end,
-                'now': now,
-                'u': item.user_id,
-            })
+            """), params)
         else:
             db.session.execute(text("""
                 INSERT INTO dw_subscriptions (
                     user_id, plan, status, provider, provider_ref,
-                    current_period_start, current_period_end, created_at, updated_at
+                    current_period_start, current_period_end, seats, created_at, updated_at
                 ) VALUES (
                     :u, :plan, 'active', :provider, :provider_ref,
-                    :period_start, :period_end, :now, :now
+                    :period_start, :period_end, :seats, :now, :now
                 )
-            """), {
-                'u': item.user_id,
-                'plan': product,
-                'provider': item.provider or 'woovi',
-                'provider_ref': activation_ref,
-                'period_start': start,
-                'period_end': end,
-                'now': now,
-            })
+            """), params)
 
         db.session.execute(
             text("UPDATE users SET plan = :plan WHERE id = :u"),
@@ -146,6 +186,8 @@ def install_payments(app, db, auth_required, fail, log):
         db.session.commit()
         log('subscription.activated', item.user_id, 'subscription', item.user_id, {
             'plan': product,
+            'cycle': cycle,
+            'seats': seats,
             'payment_id': item.id,
             'period_end': end.isoformat() + 'Z',
         })
@@ -241,19 +283,23 @@ def install_payments(app, db, auth_required, fail, log):
 
     @app.get('/api/payments/products')
     def payment_products():
-        return jsonify({'success': True, 'products': {
+        catalog = dw_plans.public_catalog()
+        products = {
             'document_storage': {'amount_cents': 0, 'label': 'Guardar e compartilhar documentos'},
-            'pro_monthly': {'amount_cents': 4990, 'label': 'Plano Pro - 30 dias'},
-            'team_monthly': {'amount_cents': 9990, 'label': 'Plano Equipe - 30 dias'},
             'document_validation': {'amount_cents': 390, 'label': 'Validacao avancada de documento'},
             'contract_validation': {'amount_cents': 790, 'label': 'Validacao avancada de contrato'},
-        }})
+        }
+        for product in ('pro_monthly', 'pro_annual', 'team_monthly', 'team_annual'):
+            products[product] = {'amount_cents': dw_plans.price_cents(product), 'label': product_label(normalize_product(product))}
+        for pack_id, pack in dw_plans.PACKS.items():
+            products[pack_id] = {'amount_cents': pack['price'], 'label': pack['label']}
+        return jsonify({'success': True, 'products': products, 'plans': catalog['plans'], 'packs': catalog['packs']})
 
     @app.post('/api/payments/intent')
     @auth_required
     def create_payment_intent():
         body = request.get_json(silent=True) or {}
-        product_type = normalize_product(body.get('product_type') or 'document')
+        product_type = normalize_product(body.get('product_type') or 'document', body.get('seats'))
         method = body.get('method') or 'wallet'
         try:
             amount = price_for(product_type)
@@ -269,7 +315,7 @@ def install_payments(app, db, auth_required, fail, log):
     @auth_required
     def create_woovi_payment():
         body = request.get_json(silent=True) or {}
-        product_type = normalize_product(body.get('product_type') or 'document')
+        product_type = normalize_product(body.get('product_type') or 'document', body.get('seats'))
         try:
             amount = price_for(product_type)
         except ValueError as exc:

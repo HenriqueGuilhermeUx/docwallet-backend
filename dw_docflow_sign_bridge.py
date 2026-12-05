@@ -233,6 +233,9 @@ def install_docflow_sign_bridge(app, db, auth_required, fail, log):
         if not clean_parties:
             clean_parties = [{'name': request.user.name, 'email': request.user.email, 'phone': ''}]
 
+        import dw_plans
+        dw_plans.consume(request.user.id, 'signatures')
+
         document = _document(submission['document_id'])
         content = _build_content(submission, document)
         signature_request_id = str(uuid.uuid4())

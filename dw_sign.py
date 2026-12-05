@@ -248,18 +248,21 @@ def install_sign(app, db, auth_required, fail, log):
             packed.append(pack_request(req, parties))
         return jsonify({'success': True, 'requests': packed})
 
-    @app.post('/api/signatures/request')
-    @auth_required
-    def create_signature_request():
-        body = request.get_json(silent=True) or {}
+    def create_signature_request_for(user_id, body):
+        """Cria o pedido de assinatura. Usado pela API e pelo assistente do WhatsApp.
+
+        Devolve (request, parties) ou levanta ValueError com a mensagem para a pessoa.
+        """
         title = (body.get('title') or 'Contrato DocWallet Docs').strip()
         content = body.get('contract_content') or body.get('content') or ''
         parties = body.get('parties') or []
         if not content.strip():
-            return fail('Conteúdo do contrato é obrigatório.', 400)
+            raise ValueError('Conteúdo do contrato é obrigatório.')
         if len(parties) < 1:
-            return fail('Informe pelo menos uma parte para assinatura.', 400)
-        req = SignatureRequest(user_id=request.user.id, title=title[:240], contract_content=content, content_hash=hash_text(content))
+            raise ValueError('Informe pelo menos uma parte para assinatura.')
+        import dw_plans
+        dw_plans.consume(user_id, 'signatures')  # entra na mesma transação
+        req = SignatureRequest(user_id=user_id, title=title[:240], contract_content=content, content_hash=hash_text(content))
         db.session.add(req)
         db.session.flush()
         created = []
@@ -277,11 +280,22 @@ def install_sign(app, db, auth_required, fail, log):
             created.append(p)
         if not created:
             db.session.rollback()
-            return fail('Nenhuma parte válida informada.', 400)
+            raise ValueError('Nenhuma parte válida informada.')
         db.session.add(SignatureEvent(request_id=req.id, event_type='request.created', payload={'count': len(created), 'title': req.title}))
         db.session.commit()
-        log('signature.request.create', request.user.id, 'signature', req.id, {'parties': len(created)})
+        log('signature.request.create', user_id, 'signature', req.id, {'parties': len(created)})
+        return req, created
+
+    @app.post('/api/signatures/request')
+    @auth_required
+    def create_signature_request():
+        try:
+            req, created = create_signature_request_for(request.user.id, request.get_json(silent=True) or {})
+        except ValueError as exc:
+            return fail(str(exc), 400)
         return jsonify({'success': True, 'request': pack_request(req, created)}), 201
+
+    app.extensions['docwallet_signature_create'] = create_signature_request_for
 
     @app.get('/api/signatures/<request_id>')
     @auth_required

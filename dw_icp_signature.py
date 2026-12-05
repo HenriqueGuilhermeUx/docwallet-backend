@@ -299,6 +299,8 @@ def install_icp_signature(app, db, auth_required, fail, log):
     from flask import jsonify, request
     from sqlalchemy import text
 
+    from dw_plans import PlanLimit as PlanLimitError
+
     ENABLED = os.environ.get("ICP_SIGNATURE_ENABLED", "false").lower() == "true"
     PROVIDER_NAME = os.environ.get("ICP_SIGNATURE_PROVIDER", "pending_provider").strip().lower() or "pending_provider"
     MODE = os.environ.get("ICP_SIGNATURE_MODE", "external_provider").strip() or "external_provider"
@@ -532,6 +534,10 @@ def install_icp_signature(app, db, auth_required, fail, log):
         if existing and existing.status in reusable:
             return existing
 
+        if provider_is_configured():
+            import dw_plans
+            # Cada sessão ICP nova tem custo no provedor: conta na franquia de quem enviou.
+            dw_plans.consume(req["user_id"], "icp")
         result = provider().create_session(req, party)
         session = IcpSignatureSession(
             request_id=req["id"],
@@ -776,9 +782,13 @@ def install_icp_signature(app, db, auth_required, fail, log):
         )
         if not parties:
             return fail("Nenhuma parte encontrada para assinatura.", 404)
+        import dw_plans
         try:
             created = [create_or_reuse_session(req, p, request.user.id) for p in parties]
             db.session.commit()
+        except dw_plans.PlanLimit:
+            db.session.rollback()
+            raise
         except LacunaProviderError as exc:
             db.session.rollback()
             return fail(f"Falha ao preparar sessão Lacuna Rest PKI: {str(exc)}", 502)
@@ -817,6 +827,13 @@ def install_icp_signature(app, db, auth_required, fail, log):
                 {"provider": PROVIDER_NAME, "enabled": ENABLED, "status": session.status},
             )
             db.session.commit()
+        except PlanLimitError:
+            db.session.rollback()
+            return fail(
+                "Quem enviou este documento atingiu o limite de assinaturas ICP-Brasil do plano. "
+                "Avise o remetente para liberar mais assinaturas.",
+                402,
+            )
         except LacunaProviderError as exc:
             db.session.rollback()
             return fail(f"Falha ao iniciar assinatura na Lacuna Rest PKI: {str(exc)}", 502)

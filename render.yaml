@@ -56,3 +56,13 @@ services:
       # APKs antigos mandam a sessão em ?s=. Mude para "false" quando todos atualizarem.
       - key: DOWNLOAD_ALLOW_LEGACY_SESSION_QUERY
         value: "true"
+      # Planos: "on" bloqueia ao passar do limite; "observe" só registra.
+      - key: PLAN_ENFORCEMENT
+        value: "on"
+      - key: PLAN_TRIAL_DAYS
+        value: "14"
+      # Quem já tinha conta antes do lançamento ganha o Equipe até esta data.
+      - key: PLAN_LAUNCH_AT
+        value: "2026-12-06T00:00:00"
+      - key: PLAN_LEGACY_GRACE_UNTIL
+        value: "2027-01-06T00:00:00"
