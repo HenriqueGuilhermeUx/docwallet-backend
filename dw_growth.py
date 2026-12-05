@@ -839,7 +839,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
                 assistant_handler = app.extensions.get("docwallet_whatsapp_assistant_text")
                 if assistant_handler:
                     try:
-                        assistant_handler(linked_user, phone, "MENU", provider="gupshup")
+                        assistant_handler(linked_user, phone, "__WELCOME__", provider="gupshup")
                     except Exception:
                         db.session.rollback()
 
@@ -870,7 +870,7 @@ def install_growth(app, db, Document, auth_required, fail, log):
             unlinked_handler = app.extensions.get("docwallet_whatsapp_assistant_unlinked")
             if unlinked_handler:
                 try:
-                    unlinked_handler(phone)
+                    unlinked_handler(phone, had_file=True)
                 except Exception:
                     db.session.rollback()
             return "", 200

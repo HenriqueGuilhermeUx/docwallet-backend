@@ -258,15 +258,97 @@ with app.app_context():
         assert assistant_handler(user_id, "+" + phone, "Cadê o contrato Alpha?", provider="gupshup") is True
         assert "Contrato Alpha pessoal" in str(sent[-1])
         assert assistant_handler(user_id, "+" + phone, "BUSCAR confidencial", provider="gupshup") is True
-        assert "Nenhum documento" in str(sent[-1])
+        assert "Não achei" in str(sent[-1])
         assert assistant_handler(user_id, "+" + phone, "BUSCAR %%%", provider="gupshup") is True
-        assert "Nenhum documento" in str(sent[-1])
+        assert "Não achei" in str(sent[-1])
         assert assistant_handler(user_id, "+" + phone, "CONTRATO", provider="gupshup") is True
         assert assistant_handler(user_id, "+" + phone, "BUSCAR contrato Alpha", provider="gupshup") is True
-        assert "Conclua a minuta" in str(sent[-1])
+        assert "Termine o contrato" in str(sent[-1])
         assert assistant_handler(user_id, "+" + phone, "CANCELAR", provider="gupshup") is True
         count = len(sent)
         assert assistant_handler(None, "+" + phone, "BUSCAR contrato Alpha", provider="gupshup") is False
         assert len(sent) == count
+
+# ---------------------------------------------------------------- UX nova
+with app.app_context():
+    sent.clear()
+    with patch.dict(os.environ, {"GUPSHUP_API_KEY": "synthetic-not-a-real-key", "DOCWALLET_API_PUBLIC_URL": "https://api.example.test"}), \
+            patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        # Boas-vindas personalizadas ao ligar o número.
+        assert assistant_handler(user_id, "+" + phone, "__WELCOME__", provider="gupshup") is True
+        assert "Seu WhatsApp está ligado" in str(sent[-1])
+
+        # Menu com nome e situação.
+        assert assistant_handler(user_id, "+" + phone, "oi", provider="gupshup") is True
+        assert sent[-1]["type"] == "list" and "Oi," in sent[-1]["body"]
+
+        # Busca explícita com um resultado manda o próprio arquivo, com link temporário.
+        assert assistant_handler(user_id, "+" + phone, "BUSCAR contrato Alpha", provider="gupshup") is True
+        assert sent[-1]["type"] == "file", sent[-1]
+        assert "dt=" in sent[-1]["url"] and "/api/documents/" in sent[-1]["url"]
+        assert "synthetic-test-only" not in str(sent[-1])
+
+        # Texto livre vira busca (lista para escolher, sem mandar sozinho).
+        assert assistant_handler(user_id, "+" + phone, "contrato alpha", provider="gupshup") is True
+        assert sent[-1]["type"] == "list" and "DOC_SEND:" in str(sent[-1])
+        doc_id = str(sent[-1]).split("DOC_SEND:")[1].split("'")[0]
+        assert assistant_handler(user_id, "+" + phone, "DOC_SEND:" + doc_id, provider="gupshup") is True
+        assert sent[-1]["type"] == "file"
+        # Documento de outra pessoa nunca é enviado.
+        other_doc = db.session.execute(db.text("SELECT id FROM documents WHERE user_id = :u"), {"u": other_id}).scalar_one()
+        assert assistant_handler(user_id, "+" + phone, "DOC_SEND:" + other_doc, provider="gupshup") is True
+        assert sent[-1]["type"] == "text" and "Não consegui" in sent[-1]["text"]
+
+        # Sem resultado e sem comando: ajuda em vez de silêncio.
+        assert assistant_handler(user_id, "+" + phone, "xyzzy qwerty", provider="gupshup") is True
+        assert "Não entendi" in str(sent[-1])
+
+        # Número desconhecido: não responde a qualquer texto.
+        count = len(sent)
+        assert assistant_handler(None, "+5511900000000", "qualquer coisa", provider="gupshup") is False
+        assert len(sent) == count
+
+        # Comprovantes de quem é de empresa: uma pergunta só para várias fotos.
+        ws = client.post("/api/workspaces", headers=headers, json={"name": "Empresa CI"}).get_json()["workspace"]["id"]
+        media = app.extensions["docwallet_whatsapp_assistant_media"]
+        receipts = []
+        for i in range(3):
+            d = Document(user_id=user_id, name=f"foto-{i}.jpg", original_filename=f"foto-{i}.jpg", stored_filename=f"r{i}.jpg",
+                         file_path="/tmp/synthetic-receipt", file_type="image/jpeg", file_hash="b" * 64,
+                         doc_type="other", category="other", file_size=0)
+            db.session.add(d)
+            db.session.commit()
+            receipts.append(d)
+        before = len(sent)
+        for d in receipts:
+            media(d, user_id, "+" + phone, provider="gupshup")
+        assert len(sent) == before + 1, sent[before:]
+        assert "É despesa da Empresa CI" in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "CLASSIFY_WS:0", provider="gupshup") is True
+        assert "Enviado para a Empresa CI" in str(sent[-1])
+        n = db.session.execute(db.text("SELECT COUNT(*) FROM dw_expense_submissions WHERE workspace_id = :w"), {"w": ws}).scalar()
+        assert n == 3, n
+
+        # Contrato até a assinatura sem sair do WhatsApp (envio simulado).
+        invites = []
+        app.extensions["docwallet_signature_invite"] = lambda u, r, p, ch, reminder=False: invites.append((r, p, ch)) or {"success": True, "mode": "template"}
+        contract_id = db.session.execute(db.text("SELECT id FROM contracts WHERE user_id = :u LIMIT 1"), {"u": user_id}).scalar_one()
+        assert assistant_handler(user_id, "+" + phone, "CONTRACT_SIGN:" + contract_id, provider="gupshup") is True
+        assert "Quem vai assinar" in str(sent[-1])
+        assert assistant_handler(user_id, "+" + phone, "João Silva 11 98888-7777\nMaria Souza maria@example.com", provider="gupshup") is True
+        assert "João Silva" in str(sent[-1]) and "Maria Souza" in str(sent[-1])
+        nonce = json.loads(db.session.execute(db.text("SELECT data_json FROM dw_whatsapp_assistant_flows WHERE user_id = :u AND flow_type = 'sign'"), {"u": user_id}).scalar_one())["nonce"]
+        assert assistant_handler(user_id, "+" + phone, "SIGN_SEND:" + nonce, provider="gupshup") is True
+        assert "Enviado para assinatura" in str(sent[-1])
+        assert len(invites) == 2 and {i[2] for i in invites} == {"whatsapp", "email"}
+        parties = db.session.execute(db.text("SELECT name, phone, email FROM signature_parties")).mappings().all()
+        assert any(p["phone"] == "5511988887777" for p in parties), parties
+
+        # Pendências com nomes e lembrete.
+        assert assistant_handler(user_id, "+" + phone, "PENDENCIAS", provider="gupshup") is True
+        assert "falta" in str(sent[-1]) and "João" in str(sent[-1]) and "Maria" in str(sent[-1])
+        invites.clear()
+        assert assistant_handler(user_id, "+" + phone, "SIGN_REMIND_ALL", provider="gupshup") is True
+        assert len(invites) == 2 and "Lembrete enviado para 2" in str(sent[-1])
 
 print("DocWallet WhatsApp assistant smoke: OK")
