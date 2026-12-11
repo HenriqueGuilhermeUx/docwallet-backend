@@ -23,6 +23,26 @@ def enabled():
     return os.environ.get("DOCUMENT_INTELLIGENCE_LOCAL_OCR", "false").lower() == "true"
 
 
+def ocr_status():
+    """Diagnóstico sem efeito colateral: flag, binário e Pillow presentes?
+
+    Nunca levanta: boot e health-check não podem quebrar por falta de OCR.
+    """
+    binary = shutil.which("tesseract")
+    try:
+        import PIL  # noqa: F401
+        pillow = True
+    except Exception:
+        pillow = False
+    return {
+        "enabled": enabled(),
+        "tesseract": bool(binary),
+        "pillow": pillow,
+        "ready": bool(enabled() and binary and pillow),
+        "languages": "por+eng",
+    }
+
+
 def extract_image_text(path):
     if not enabled():
         return ""

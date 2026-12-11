@@ -1509,6 +1509,21 @@ _dw_install_nexoffice_upload_bridge(app, db, User, Document, error_response, aud
 # END_DW_NEXOFFICE_UPLOAD_INSTALL
 
 
+# BEGIN_DW_TININDO_INSTALL
+# Frente A "tinindo" (11/12): PDF real, alerta proativo (flag off) e API de
+# serviço do ecossistema (flag off). Módulos aditivos; nada aqui envia
+# mensagem, cobra ou muda comportamento com as flags desligadas.
+from dw_pdf_signing import install_pdf_signing as _dw_install_pdf_signing
+_dw_install_pdf_signing(app, db, require_auth, error_response, audit)
+
+from dw_expiry_alerts import install_expiry_alerts as _dw_install_expiry_alerts
+_dw_install_expiry_alerts(app, db, audit)
+
+from dw_service_api import install_service_api as _dw_install_service_api
+_dw_install_service_api(app, db, require_auth, error_response, audit)
+# END_DW_TININDO_INSTALL
+
+
 
 
 if __name__ == "__main__":

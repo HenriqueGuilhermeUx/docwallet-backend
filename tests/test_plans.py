@@ -72,7 +72,7 @@ assert dw_plans.price_cents("team_annual", 6) == 99900 + 14900
 assert dw_plans.price_cents("team_monthly", 1) == 9990  # mínimo 5 usuários
 catalog = client.get("/api/plans").get_json()
 ids = [p["id"] for p in catalog["plans"]]
-assert ids == ["free", "pro", "team", "business"], ids
+assert ids == ["free", "pro", "team", "plus", "business"], ids
 assert catalog["packs"]
 
 # 1) Conta nova: 14 dias de Equipe para testar.

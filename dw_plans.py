@@ -45,31 +45,35 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "highlights": [
             "Até 50 documentos guardados",
             "3 assinaturas eletrônicas por mês",
-            "IA que lê e organiza seus documentos",
+            "Leitura e organização de PDF e foto",
             "Modelos de contrato prontos",
             "Links de compartilhamento com prazo",
         ],
     },
+    # Id legado "pro" = Autônomo (assinantes e códigos de pagamento antigos
+    # continuam válidos; só nome/limites mudam).
     "pro": {
-        "name": "Pro",
+        "name": "Autônomo",
         "tagline": "Para o profissional que resolve tudo pelo celular.",
         "audience": "Autônomos e profissionais",
         "monthly": 4990,
         "annual": 49900,
         "seats": 1,
-        "limits": {"documents": None, "signatures": 30, "icp": 10, "whatsapp": 300},
+        "limits": {"documents": 500, "signatures": 30, "icp": 10, "whatsapp": 300},
         "features": {"whatsapp": True, "workspace": False, "expenses": False},
         "highlights": [
-            "Documentos ilimitados",
+            "Até 500 documentos ativos guardados",
             "DocWallet no seu WhatsApp (300 mensagens/mês)",
             "30 assinaturas eletrônicas por mês",
             "10 assinaturas ICP-Brasil por mês",
-            "Lembretes automáticos de assinatura",
-            "Pendências e vencimentos com IA",
+            "Leitura e organização de PDF e foto",
+            "Pendências e vencimentos",
         ],
     },
+    # Id legado "team" = Empresa. ICP 25 p/ novos; quem já assinava mantém
+    # 40 via dw_subscriptions.icp_limit_override (grandfather, ver install).
     "team": {
-        "name": "Equipe",
+        "name": "Empresa",
         "tagline": "Para a empresa que recebe comprovante e contrato de muita gente.",
         "audience": "Pequenas e médias empresas",
         "monthly": 9990,
@@ -78,16 +82,40 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "extra_seat_monthly": 1490,
         "extra_seat_annual": 14900,
         "max_seats": 200,
-        "limits": {"documents": None, "signatures": 100, "icp": 40, "whatsapp": 1500},
+        "limits": {"documents": 2000, "signatures": 100, "icp": 25, "whatsapp": 1500},
         "per_extra_seat": {"signatures": 10, "whatsapp": 150},
         "features": {"whatsapp": True, "workspace": True, "expenses": True},
         "highlights": [
             "5 usuários incluídos (+R$ 14,90 por usuário extra)",
             "Equipe envia comprovantes pelo WhatsApp",
             "Aprovação de despesas, orçamento de viagem e relatório",
+            "Até 2.000 documentos ativos guardados",
             "100 assinaturas eletrônicas por mês",
-            "40 assinaturas ICP-Brasil por mês",
+            "25 assinaturas ICP-Brasil por mês",
             "1.500 mensagens de WhatsApp por mês",
+            "Painel do gestor e projetos",
+        ],
+    },
+    "plus": {
+        "name": "Empresa Plus",
+        "tagline": "Para a operação que guarda documento de muita gente, todo dia.",
+        "audience": "Empresas em crescimento",
+        "monthly": 19990,
+        "annual": 199900,
+        "seats": 15,
+        "extra_seat_monthly": 1490,
+        "extra_seat_annual": 14900,
+        "max_seats": 200,
+        "limits": {"documents": 10000, "signatures": 300, "icp": 60, "whatsapp": 4000},
+        "per_extra_seat": {"signatures": 10, "whatsapp": 150},
+        "features": {"whatsapp": True, "workspace": True, "expenses": True},
+        "highlights": [
+            "15 usuários incluídos (+R$ 14,90 por usuário extra)",
+            "Até 10.000 documentos ativos guardados",
+            "300 assinaturas eletrônicas por mês",
+            "60 assinaturas ICP-Brasil por mês",
+            "4.000 mensagens de WhatsApp por mês",
+            "Equipe envia comprovantes pelo WhatsApp",
             "Painel do gestor e projetos",
         ],
     },
@@ -101,7 +129,7 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "limits": {"documents": None, "signatures": None, "icp": None, "whatsapp": None},
         "features": {"whatsapp": True, "workspace": True, "expenses": True},
         "highlights": [
-            "Tudo do Equipe, sem franquias fixas",
+            "Tudo do Empresa Plus, sem franquias fixas",
             "DocFlow: processos com etapas e aprovações",
             "API e integrações",
             "Número de WhatsApp dedicado",
@@ -127,9 +155,25 @@ PACKS: Dict[str, Dict[str, Any]] = {
     "pack_signatures_20": {"kind": "signatures", "amount": 20, "price": 1990, "label": "+20 assinaturas eletrônicas"},
     "pack_icp_10": {"kind": "icp", "amount": 10, "price": 990, "label": "+10 assinaturas ICP-Brasil"},
     "pack_whatsapp_500": {"kind": "whatsapp", "amount": 500, "price": 2990, "label": "+500 mensagens de WhatsApp"},
+    # Capacidade extra de documentos ativos. A cobrança é mensal no catálogo,
+    # mas o crédito atual não expira sozinho: renovação/expiração é manual
+    # até existir assinatura recorrente de pacote (ver docs/tinindo-backend.md).
+    "pack_documents_1000": {"kind": "documents", "amount": 1000, "price": 1990, "label": "+1.000 documentos ativos"},
 }
 
-RANK = {"free": 0, "pro": 1, "team": 2, "business": 3, "partner": 3}
+# Nomes novos -> ids legados (códigos antigos nunca quebram).
+LEGACY_PLAN_ALIASES = {
+    "autonomo": "pro", "autônomo": "pro",
+    "empresa": "team", "equipe": "team",
+    "empresa_plus": "plus", "empresa-plus": "plus", "plus": "plus",
+}
+
+
+def normalize_plan(value) -> str:
+    plan = str(value or "free").strip().lower()
+    return LEGACY_PLAN_ALIASES.get(plan, plan)
+
+RANK = {"free": 0, "pro": 1, "team": 2, "plus": 3, "business": 4, "partner": 4}
 
 KIND_LABEL = {
     "documents": "documentos guardados",
@@ -166,7 +210,7 @@ class PlanLimit(Exception):
                 "limit": self.limit,
                 "used": self.used,
                 "upgradeTo": self.upgrade_to,
-                "pack": pack if self.plan in ("pro", "team") else None,
+                "pack": pack if self.plan in ("pro", "team", "plus") else None,
                 "upgradeUrl": public_url() + "/planos",
             },
         }
@@ -177,27 +221,22 @@ def public_url() -> str:
 
 
 def suggest_upgrade(plan: str, kind: str) -> Optional[str]:
+    plan = normalize_plan(plan)
     if kind in ("workspace", "seats") or (kind == "whatsapp" and plan == "pro"):
-        return "team" if plan != "team" else "business"
-    if plan == "free":
-        return "pro"
-    if plan == "pro":
-        return "team"
-    if plan == "team":
-        return "business"
-    return None
+        return {"free": "team", "pro": "team", "team": "plus", "plus": "business"}.get(plan)
+    return {"free": "pro", "pro": "team", "team": "plus", "plus": "business"}.get(plan)
 
 
 def default_message(kind: str, plan: str, limit: Optional[int]) -> str:
     name = CATALOG.get(plan, {}).get("name", plan)
     if kind == "workspace":
-        return "Empresa, equipe e despesas fazem parte do plano Equipe."
+        return "Empresa, equipe e despesas fazem parte dos planos Empresa e Empresa Plus."
     if kind == "whatsapp_feature":
-        return "O DocWallet no WhatsApp está nos planos Pro e Equipe."
+        return "O DocWallet no WhatsApp está nos planos Autônomo, Empresa e Empresa Plus."
     if kind == "seats":
         return f"Seu plano {name} tem {limit} usuários. Aumente o número de usuários para convidar mais pessoas."
     if kind == "documents":
-        return f"O plano {name} guarda até {limit} documentos. Assine o Pro para guardar sem limite."
+        return f"O plano {name} guarda até {limit} documentos ativos. Compre +1.000 documentos ou mude de plano."
     label = KIND_LABEL.get(kind, kind)
     return f"Você usou as {limit} {label} do plano {name} neste mês. Compre um pacote extra ou mude de plano."
 
@@ -249,20 +288,33 @@ def own_plan(user_id: str) -> Dict[str, Any]:
     user = _row("SELECT id, plan, created_at FROM users WHERE id = :u", {"u": user_id})
     if not user:
         return {"plan": "free", "source": "none", "seats": 1, "until": None}
-    manual = (user["plan"] or "free").strip().lower()
+    manual = normalize_plan(user["plan"])
     if manual in ("business", "partner"):
         return {"plan": manual, "source": "manual", "seats": None, "until": None}
 
-    sub = _row(
-        "SELECT plan, status, current_period_end, seats FROM dw_subscriptions WHERE user_id = :u",
-        {"u": user_id},
-    )
+    try:
+        sub = _row(
+            "SELECT plan, status, current_period_end, seats, icp_limit_override "
+            "FROM dw_subscriptions WHERE user_id = :u",
+            {"u": user_id},
+        )
+    except Exception:
+        # Banco ainda sem a coluna do grandfather (migration não rodou):
+        # cai para a consulta antiga em vez de quebrar o plano de todo mundo.
+        _db.session.rollback()
+        sub = _row(
+            "SELECT plan, status, current_period_end, seats FROM dw_subscriptions WHERE user_id = :u",
+            {"u": user_id},
+        )
     now = _now()
     if sub and sub["status"] == "active":
         end = _as_dt(sub["current_period_end"])
-        if end and end > now and sub["plan"] in CATALOG:
-            seats = sub["seats"] or CATALOG[sub["plan"]]["seats"]
-            return {"plan": sub["plan"], "source": "paid", "seats": seats, "until": end}
+        sub_plan = normalize_plan(sub["plan"])
+        if end and end > now and sub_plan in CATALOG:
+            seats = sub["seats"] or CATALOG[sub_plan]["seats"]
+            override = sub["icp_limit_override"] if "icp_limit_override" in sub.keys() else None
+            return {"plan": sub_plan, "source": "paid", "seats": seats, "until": end,
+                    "icp_limit_override": override}
 
     try:
         partner = _row(
@@ -274,9 +326,11 @@ def own_plan(user_id: str) -> Dict[str, Any]:
     if partner:
         return {"plan": "partner", "source": "nexoffice", "seats": None, "until": None}
 
-    if not sub and manual in ("pro", "team"):
-        # Concedido à mão (sem cobrança registrada).
-        return {"plan": manual, "source": "manual", "seats": CATALOG[manual]["seats"], "until": None}
+    if not sub and manual in ("pro", "team", "plus"):
+        # Concedido à mão (sem cobrança registrada). Team manual já tinha
+        # 40 ICP: grandfather também vale aqui.
+        return {"plan": manual, "source": "manual", "seats": CATALOG[manual]["seats"], "until": None,
+                "icp_limit_override": 40 if manual == "team" else None}
 
     created = _as_dt(user["created_at"])
     if created:
@@ -286,7 +340,8 @@ def own_plan(user_id: str) -> Dict[str, Any]:
         launch = _env_dt("PLAN_LAUNCH_AT")
         grace = _env_dt("PLAN_LEGACY_GRACE_UNTIL")
         if launch and grace and created < launch and now < grace:
-            return {"plan": "team", "source": "legacy_grace", "seats": CATALOG["team"]["seats"], "until": grace}
+            return {"plan": "team", "source": "legacy_grace", "seats": CATALOG["team"]["seats"],
+                    "until": grace, "icp_limit_override": 40}
 
     return {"plan": "free", "source": "free", "seats": 1, "until": None}
 
@@ -323,6 +378,9 @@ def limits_for(info: Dict[str, Any]) -> Dict[str, Optional[int]]:
     for kind, per in (plan.get("per_extra_seat") or {}).items():
         if limits.get(kind) is not None:
             limits[kind] += per * extra
+    override = info.get("icp_limit_override")
+    if override and limits.get("icp") is not None:
+        limits["icp"] = max(limits["icp"], int(override))
     limits["seats"] = seats
     return limits
 
@@ -435,13 +493,36 @@ def whatsapp_allowed(user_id: str) -> Tuple[bool, Optional[PlanLimit]]:
         return False, exc
 
 
+def documents_used(account_id: str) -> int:
+    """Documentos ativos da conta que paga (dono + membros da empresa)."""
+    try:
+        row = _row(
+            """
+            SELECT COUNT(*) AS n FROM documents
+             WHERE user_id = :a
+                OR user_id IN (
+                    SELECT m.user_id FROM dw_workspace_members m
+                      JOIN dw_workspaces w ON w.id = m.workspace_id
+                     WHERE w.owner_user_id = :a AND m.status = 'active')
+            """,
+            {"a": account_id},
+        )
+    except Exception:
+        _db.session.rollback()
+        row = _row("SELECT COUNT(*) AS n FROM documents WHERE user_id = :a", {"a": account_id})
+    return int(row["n"]) if row else 0
+
+
 def check_documents(user_id: str, adding: int = 1) -> None:
     account, info = account_for(user_id)
     limit = limits_for(info).get("documents")
     if limit is None:
         return
-    row = _row("SELECT COUNT(*) AS n FROM documents WHERE user_id = :u", {"u": user_id})
-    used = int(row["n"]) if row else 0
+    try:
+        limit = limit + credits_for(account, "documents")
+    except Exception:
+        _db.session.rollback()
+    used = documents_used(account)
     if used + adding > limit:
         if enforcement_on():
             raise PlanLimit("documents", info["plan"], limit, used)
@@ -531,7 +612,7 @@ def whatsapp_limit_notice(user_id: str, phone: str, exc: PlanLimit) -> None:
         return
     if exc.kind == "whatsapp_feature":
         body = (
-            "O DocWallet no WhatsApp faz parte dos planos Pro e Equipe. "
+            "O DocWallet no WhatsApp faz parte dos planos Autônomo, Empresa e Empresa Plus. "
             f"Seus documentos continuam salvos no app. Veja os planos: {public_url()}/planos"
         )
     else:
@@ -565,19 +646,20 @@ def price_cents(product: str, seats: Optional[int] = None) -> int:
     if product in PACKS:
         return PACKS[product]["price"]
     plan, _, cycle = product.partition("_")
-    if plan not in ("pro", "team") or cycle not in ("monthly", "annual"):
+    plan = normalize_plan(plan)
+    if plan not in ("pro", "team", "plus") or cycle not in ("monthly", "annual"):
         raise ValueError("Produto de pagamento inválido.")
     entry = CATALOG[plan]
     base = entry["monthly"] if cycle == "monthly" else entry["annual"]
-    if plan == "team":
-        seats = normalize_seats(seats)
+    if entry.get("extra_seat_monthly"):
+        seats = normalize_seats(seats, plan)
         extra = seats - entry["seats"]
         base += extra * (entry["extra_seat_monthly"] if cycle == "monthly" else entry["extra_seat_annual"])
     return base
 
 
-def normalize_seats(seats) -> int:
-    entry = CATALOG["team"]
+def normalize_seats(seats, plan: str = "team") -> int:
+    entry = CATALOG[normalize_plan(plan)]
     try:
         value = int(seats or entry["seats"])
     except (TypeError, ValueError):
@@ -611,8 +693,7 @@ def usage_summary(user_id: str) -> Dict[str, Any]:
     account, info = account_for(user_id)
     limits = limits_for(info)
     usage = {k: usage_for(account, k) for k in ("signatures", "icp", "whatsapp")}
-    doc_row = _row("SELECT COUNT(*) AS n FROM documents WHERE user_id = :u", {"u": user_id})
-    usage["documents"] = int(doc_row["n"]) if doc_row else 0
+    usage["documents"] = documents_used(account)
     try:
         usage["seats"] = seats_used(account)
     except Exception:
@@ -627,7 +708,7 @@ def usage_summary(user_id: str) -> Dict[str, Any]:
         "period": period_key(),
         "limits": limits,
         "usage": usage,
-        "credits": {k: credits_for(account, k) for k in ("signatures", "icp", "whatsapp")},
+        "credits": {k: credits_for(account, k) for k in ("signatures", "icp", "whatsapp", "documents")},
         "features": CATALOG[info["plan"]]["features"],
     }
 
@@ -641,6 +722,45 @@ def _log_safe(event: str, user_id: Optional[str], details: Dict[str, Any]) -> No
 
 
 # ---------------------------------------------------------------- instalação
+
+def _migrate_icp_grandfather(db) -> None:
+    """Snapshot único: quem já assinava Empresa (team) mantém 40 ICP/mês.
+
+    Aditivo e idempotente: coluna nova anulável + marcador de migration.
+    Assinante novo nasce com override NULL e cai no catálogo (25). Se algo
+    falhar (ex.: dw_subscriptions ainda não existe), o boot segue e a
+    próxima subida tenta de novo — own_plan tolera a coluna ausente.
+    """
+    try:
+        db.session.execute(text(
+            "CREATE TABLE IF NOT EXISTS dw_plan_catalog_migrations ("
+            "migration_id VARCHAR(80) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"
+        ))
+        db.session.commit()
+        dialect = db.engine.dialect.name
+        if dialect == "postgresql":
+            db.session.execute(text(
+                "ALTER TABLE dw_subscriptions ADD COLUMN IF NOT EXISTS icp_limit_override INTEGER"))
+        elif dialect == "sqlite":
+            cols = {r[1] for r in db.session.execute(text("PRAGMA table_info(dw_subscriptions)")).fetchall()}
+            if cols and "icp_limit_override" not in cols:
+                db.session.execute(text(
+                    "ALTER TABLE dw_subscriptions ADD COLUMN icp_limit_override INTEGER"))
+        db.session.commit()
+        claimed = db.session.execute(text(
+            "INSERT INTO dw_plan_catalog_migrations (migration_id, applied_at) "
+            "VALUES ('team_icp_grandfather_40_v1', :now) ON CONFLICT DO NOTHING"
+        ), {"now": _now()})
+        if claimed.rowcount == 1:
+            db.session.execute(text(
+                "UPDATE dw_subscriptions SET icp_limit_override = 40 "
+                "WHERE plan IN ('team', 'empresa', 'equipe') AND status = 'active' "
+                "AND icp_limit_override IS NULL"
+            ))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+
 
 def install_plans(app, db, auth_required, fail, log):
     global _db, _log
@@ -683,6 +803,7 @@ def install_plans(app, db, auth_required, fail, log):
             """
         ))
         db.session.commit()
+        _migrate_icp_grandfather(db)
 
     app.register_error_handler(PlanLimit, limit_response)
     app.extensions["docwallet_plans"] = __import__(__name__)
