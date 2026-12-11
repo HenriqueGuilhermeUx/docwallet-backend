@@ -26,12 +26,16 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      # DATABASE_URL/JWT_SECRET já existem no serviço (painel). NÃO usar
+      # fromDatabase docwallet-db (banco não existe -> Blueprint Sync
+      # Failed 11/12: "envVars.DATABASE_URL env var depends on
+      # non-existent DB: docwallet-db") nem generateValue no JWT_SECRET
+      # (risco de rotacionar o segredo e invalidar sessões).
+      # sync: false = blueprint preserva o valor atual do painel.
       - key: DATABASE_URL
-        fromDatabase:
-          name: docwallet-db
-          property: connectionString
+        sync: false
       - key: JWT_SECRET
-        generateValue: true
+        sync: false
       - key: CORS_ORIGINS
         value: https://docwallet.netlify.app,https://localhost,http://localhost,capacitor://localhost,ionic://localhost,http://localhost:5173
       - key: UPLOAD_DIR
