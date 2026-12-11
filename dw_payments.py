@@ -59,19 +59,22 @@ def install_payments(app, db, auth_required, fail, log):
             'contract_validation': 'contract',
             'pro': 'pro_monthly',
             'team': 'team_monthly',
+            'plus': 'plus_monthly',
+            'empresa_plus': 'plus_monthly',
         }
         value = aliases.get(value, value)
         base, _, seat_part = value.partition(':')
-        if base.startswith('team_'):
-            return f"{base}:{dw_plans.normalize_seats(seats or seat_part or None)}"
+        if base.startswith(('team_', 'plus_')):
+            plan = base.partition('_')[0]
+            return f"{base}:{dw_plans.normalize_seats(seats or seat_part or None, plan)}"
         return base
 
     def split_product(product_type):
         """('team', 'monthly', 8) / ('pro', 'annual', 1) / (None, None, None)."""
         base, _, seat_part = (product_type or '').partition(':')
         plan, _, cycle = base.partition('_')
-        if plan in ('pro', 'team') and cycle in PERIOD_DAYS:
-            seats = dw_plans.normalize_seats(seat_part or None) if plan == 'team' else 1
+        if plan in ('pro', 'team', 'plus') and cycle in PERIOD_DAYS:
+            seats = dw_plans.normalize_seats(seat_part or None, plan) if plan in ('team', 'plus') else 1
             return plan, cycle, seats
         return None, None, None
 
@@ -92,9 +95,11 @@ def install_payments(app, db, auth_required, fail, log):
             return 'DocWallet ' + dw_plans.PACKS[product_type]['label']
         plan, cycle, seats = split_product(product_type)
         if plan == 'pro':
-            return 'DocWallet Pro - ' + ('12 meses' if cycle == 'annual' else '30 dias')
+            return 'DocWallet Autônomo - ' + ('12 meses' if cycle == 'annual' else '30 dias')
         if plan == 'team':
-            return f"DocWallet Equipe ({seats} usuários) - " + ('12 meses' if cycle == 'annual' else '30 dias')
+            return f"DocWallet Empresa ({seats} usuários) - " + ('12 meses' if cycle == 'annual' else '30 dias')
+        if plan == 'plus':
+            return f"DocWallet Empresa Plus ({seats} usuários) - " + ('12 meses' if cycle == 'annual' else '30 dias')
         return 'DocWallet'
 
     def grant_pack_if_paid(item):
@@ -289,7 +294,7 @@ def install_payments(app, db, auth_required, fail, log):
             'document_validation': {'amount_cents': 390, 'label': 'Validacao avancada de documento'},
             'contract_validation': {'amount_cents': 790, 'label': 'Validacao avancada de contrato'},
         }
-        for product in ('pro_monthly', 'pro_annual', 'team_monthly', 'team_annual'):
+        for product in ('pro_monthly', 'pro_annual', 'team_monthly', 'team_annual', 'plus_monthly', 'plus_annual'):
             products[product] = {'amount_cents': dw_plans.price_cents(product), 'label': product_label(normalize_product(product))}
         for pack_id, pack in dw_plans.PACKS.items():
             products[pack_id] = {'amount_cents': pack['price'], 'label': pack['label']}

@@ -180,9 +180,24 @@ class LacunaRestPkiProvider:
         except TimeoutError as exc:
             raise LacunaProviderError("Tempo limite ao acessar o Rest PKI.") from exc
 
-    def create_session(self, req: Dict[str, Any], party: Dict[str, Any]) -> Dict[str, Any]:
-        pdf_bytes = build_text_pdf(req.get("title") or "Documento DocWallet", req.get("contract_content") or "")
-        filename = f"{_safe_filename(req.get('title') or 'documento-docwallet')}.pdf"
+    def create_session(self, req: Dict[str, Any], party: Dict[str, Any],
+                       pdf_bytes: Optional[bytes] = None, filename: Optional[str] = None) -> Dict[str, Any]:
+        """Sessão PAdES na Lacuna.
+
+        Com ``pdf_bytes``: assina os bytes ORIGINAIS do PDF enviado
+        (dw_pdf_signing). Sem: fallback explícito de texto regenerado,
+        identificado como ``text_fallback`` nos metadados — nunca é
+        apresentado como se fosse o arquivo do cliente.
+        """
+        if pdf_bytes is not None:
+            if not pdf_bytes[:1024].lstrip().startswith(b"%PDF-"):
+                raise LacunaProviderError("Arquivo de origem não é um PDF válido; sessão ICP não criada.")
+            source_kind = "uploaded_pdf"
+            filename = filename or f"{_safe_filename(req.get('title') or 'documento-docwallet')}.pdf"
+        else:
+            pdf_bytes = build_text_pdf(req.get("title") or "Documento DocWallet", req.get("contract_content") or "")
+            source_kind = "text_fallback"
+            filename = f"{_safe_filename(req.get('title') or 'documento-docwallet')}.pdf"
         return_url = f"{self.public_url}/sign/{party['code']}"
 
         document = {
@@ -225,6 +240,8 @@ class LacunaRestPkiProvider:
             "external_session_id": str(session_id),
             "message": "Sessão ICP-Brasil criada na Lacuna Rest PKI.",
             "provider_payload": {
+                "sourcePdfKind": source_kind,
+                "sourcePdfFilename": filename,
                 "sourcePdfLength": len(pdf_bytes),
                 "sourcePdfSha256": __import__("hashlib").sha256(pdf_bytes).hexdigest(),
             },
@@ -433,6 +450,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
             "supports": {
                 "icpBrasilQualified": configured,
                 "padesPdf": True,
+                "realPdfUpload": True,
                 "cadesHash": True,
                 "a1Local": MODE in {"webpki", "external_provider"},
                 "a3Desktop": MODE in {"webpki", "external_provider"},
@@ -452,7 +470,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
     class IcpSignatureProvider:
         name = "base"
 
-        def create_session(self, req, party) -> Dict[str, Any]:
+        def create_session(self, req, party, pdf_bytes=None, filename=None) -> Dict[str, Any]:
             raise NotImplementedError
 
         def get_session(self, external_session_id: str) -> Dict[str, Any]:
@@ -461,7 +479,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
     class PendingProvider(IcpSignatureProvider):
         name = "pending_provider"
 
-        def create_session(self, req, party) -> Dict[str, Any]:
+        def create_session(self, req, party, pdf_bytes=None, filename=None) -> Dict[str, Any]:
             return {
                 "status": "provider_required",
                 "redirect_url": None,
@@ -478,10 +496,10 @@ def install_icp_signature(app, db, auth_required, fail, log):
         def __init__(self):
             self.client = lacuna_provider()
 
-        def create_session(self, req, party) -> Dict[str, Any]:
+        def create_session(self, req, party, pdf_bytes=None, filename=None) -> Dict[str, Any]:
             if not ENABLED or not self.client.configured:
                 return PendingProvider().create_session(req, party)
-            return self.client.create_session(req, party)
+            return self.client.create_session(req, party, pdf_bytes=pdf_bytes, filename=filename)
 
         def get_session(self, external_session_id: str) -> Dict[str, Any]:
             return self.client.get_session(external_session_id)
@@ -489,7 +507,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
     class ExternalProvider(IcpSignatureProvider):
         name = "external_provider"
 
-        def create_session(self, req, party) -> Dict[str, Any]:
+        def create_session(self, req, party, pdf_bytes=None, filename=None) -> Dict[str, Any]:
             if not ENABLED or not PROVIDER_BASE_URL or PROVIDER_NAME in {"pending_provider", "mock"}:
                 return PendingProvider().create_session(req, party)
             callback = f"{PUBLIC_URL}/sign/{party['code']}"
@@ -534,11 +552,21 @@ def install_icp_signature(app, db, auth_required, fail, log):
         if existing and existing.status in reusable:
             return existing
 
+        # PDF real: bytes originais ou falha explícita (nunca texto no lugar).
+        pdf_bytes, pdf_filename, source_sha = None, None, None
+        try:
+            import dw_pdf_signing
+            found = dw_pdf_signing.read_source_bytes(db, req["id"])
+        except ValueError as exc:
+            raise LacunaProviderError(str(exc)) from exc
+        if found:
+            pdf_bytes, source = found
+            pdf_filename, source_sha = source["filename"], source["sha256"]
         if provider_is_configured():
             import dw_plans
             # Cada sessão ICP nova tem custo no provedor: conta na franquia de quem enviou.
             dw_plans.consume(req["user_id"], "icp")
-        result = provider().create_session(req, party)
+        result = provider().create_session(req, party, pdf_bytes=pdf_bytes, filename=pdf_filename)
         session = IcpSignatureSession(
             request_id=req["id"],
             party_code=party["code"],
@@ -547,7 +575,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
             mode=MODE,
             status=result.get("status") or "provider_required",
             signature_standard="PAdES",
-            document_hash=req["content_hash"],
+            document_hash=source_sha or req["content_hash"],
             external_session_id=result.get("external_session_id"),
             redirect_url=result.get("redirect_url"),
             metadata_json=build_session_metadata(party, result),
@@ -616,6 +644,12 @@ def install_icp_signature(app, db, auth_required, fail, log):
                 for s in icp
             ],
         }
+        try:
+            import dw_pdf_signing
+            _src = dw_pdf_signing.get_source(db, request_id)
+            payload["source_pdf_sha256"] = _src["sha256"] if _src else None
+        except Exception:
+            payload["source_pdf_sha256"] = None
         source = (req["contract_content"] or "") + "\n\nDOCWALLET_SIGNATURES_V2\n" + json.dumps(
             payload, sort_keys=True, ensure_ascii=False, default=str
         )

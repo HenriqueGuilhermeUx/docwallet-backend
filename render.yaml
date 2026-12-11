@@ -1,10 +1,14 @@
 services:
   - type: web
     name: docwallet-backend
-    runtime: python
+    # Docker (não runtime python): o OCR de foto precisa do Tesseract do
+    # sistema (por+eng), que o runtime python do Render não instala.
+    # ATENÇÃO antes de sincronizar o blueprint: confirmar no painel que o
+    # disco persistente continua montado em /data (uploads) após a troca
+    # de runtime. Sem o disco, uploads somem a cada deploy.
+    runtime: docker
     plan: starter
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120 --log-level info
+    dockerfilePath: ./Dockerfile
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
@@ -28,6 +32,21 @@ services:
         value: "true"
       - key: DOCUMENT_INTELLIGENCE_ALLOW_EXTERNAL
         value: "false"
+      # OCR local de foto (Tesseract por+eng no Dockerfile). Decisão 11/12: ligar.
+      # Se o binário faltar, dw_local_ocr falha gracioso e o boot não quebra.
+      - key: DOCUMENT_INTELLIGENCE_LOCAL_OCR
+        value: "true"
+      # Alerta proativo de vencimento: DESLIGADO até o Henrique aprovar
+      # template WhatsApp + criar o cron diário (ver docs/tinindo-backend.md).
+      - key: DOCWALLET_EXPIRY_ALERTS_ENABLED
+        value: "false"
+      - key: DOCWALLET_EXPIRY_WHATSAPP_TEMPLATE_ID
+        sync: false
+      # API de serviço do ecossistema: DESLIGADA até provisionar chaves.
+      - key: DOCWALLET_SERVICE_API_ENABLED
+        value: "false"
+      - key: DOCWALLET_SERVICE_WEBHOOK_MASTER_KEY
+        sync: false
       - key: DOCFLOW_ENABLED
         value: "true"
       - key: DOCFLOW_DEFAULT_TENANT_NAME
