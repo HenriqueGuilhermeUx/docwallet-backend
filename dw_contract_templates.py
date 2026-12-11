@@ -9,7 +9,11 @@ um segundo motor de assinatura nem duplica a assinatura do PDF real
 (frente A) — ele entrega título + conteúdo + PDF gerado para essas rotas.
 
 Copy jurídica honesta: todo modelo é uma minuta para revisão das partes,
-não é parecer jurídico e não promete validade/enforceability.
+não é parecer jurídico e não promete validade/enforceability. Cláusulas
+completadas e aprovadas por Henrique em 11/12/2026 (foro, atraso, LGPD,
+testemunhas, identificação e cautelas de locação/clínica) — minutas padrão
+sem revisão jurídica externa. A flag continua OFF por padrão; ligar é
+operação separada, fora desta rodada.
 
 LGPD: só os campos do modelo são coletados; auditoria registra apenas
 template_id/versão/hash — nunca valores preenchidos.
@@ -24,7 +28,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-CATALOG_VERSION = "2026-12-11.1"
+CATALOG_VERSION = "2026-12-11.2"
 DISCLAIMER = (
     "Minuta gerada a partir de modelo do DocWallet, para revisão das partes. "
     "Não é parecer jurídico e não garante validade para o seu caso concreto; "
@@ -61,7 +65,8 @@ CROSS_SELL = {
 }
 
 
-def _f(key, label, type="text", required=True, max_length=240, placeholder="", help="", options=None):
+def _f(key, label, type="text", required=True, max_length=240, placeholder="",
+       help="", options=None, default=None):
     field = {
         "key": key,
         "label": label,
@@ -73,16 +78,94 @@ def _f(key, label, type="text", required=True, max_length=240, placeholder="", h
     }
     if options:
         field["options"] = options
+    if default is not None:
+        # Padrão da minuta: campo vazio usa este valor (editável no formulário).
+        field["default"] = default
     return field
 
 
-_PARTIES = [
-    _f("party_a_name", "Parte A — nome completo ou razão social", placeholder="Ex.: Maria Silva"),
-    _f("party_a_document", "Parte A — CPF/CNPJ (opcional)", required=False, max_length=32),
-    _f("party_b_name", "Parte B — nome completo ou razão social", placeholder="Ex.: Empresa Exemplo LTDA"),
-    _f("party_b_document", "Parte B — CPF/CNPJ (opcional)", required=False, max_length=32),
-    _f("city", "Cidade de assinatura", placeholder="Ex.: Santos/SP"),
+_DOC_HELP_REQUIRED = "Identificação da parte neste modelo. Só conferimos o formato (11 ou 14 dígitos)."
+_DOC_HELP_RECOMMENDED = ("Recomendado para identificar a parte. Só conferimos o formato "
+                         "(11 ou 14 dígitos); deixe vazio apenas se não tiver o documento.")
+
+
+def _parties(a_document_required, b_document_required):
+    """Partes com CPF/CNPJ obrigatório ou recomendado, conforme o modelo.
+
+    Obrigatório onde a identificação é central para cobrança/execução
+    (prestação, honorários, locação, síndico); recomendado onde exigir
+    criaria barreira desproporcional na porta de entrada (NDA preliminar,
+    consentimento administrativo de clínica, proposta de autônomo).
+    """
+    def doc(key, label, required):
+        suffix = "" if required else " (recomendado)"
+        return _f(key, f"{label} — CPF/CNPJ{suffix}", required=required, max_length=32,
+                  help=_DOC_HELP_REQUIRED if required else _DOC_HELP_RECOMMENDED)
+
+    return [
+        _f("party_a_name", "Parte A — nome completo ou razão social", placeholder="Ex.: Maria Silva"),
+        doc("party_a_document", "Parte A", a_document_required),
+        _f("party_b_name", "Parte B — nome completo ou razão social", placeholder="Ex.: Empresa Exemplo LTDA"),
+        doc("party_b_document", "Parte B", b_document_required),
+        _f("city", "Cidade de assinatura", placeholder="Ex.: Santos/SP"),
+    ]
+
+
+# Campos de atraso: padrão moderado da minuta, editável antes de gerar.
+_LATE_FIELDS = [
+    _f("late_fee_percent", "Multa por atraso (%)", type="percent", required=False,
+       max_length=8, placeholder="Padrão: 2", default="2",
+       help="Padrão da minuta: 2%. Ajuste se as partes combinarem outro percentual."),
+    _f("late_interest_percent_month", "Juros de mora (% ao mês)", type="percent",
+       required=False, max_length=8, placeholder="Padrão: 1", default="1",
+       help="Padrão da minuta: 1% ao mês, proporcional aos dias de atraso."),
 ]
+
+# Cláusulas comuns (rodada de cláusulas, aprovada por Henrique em 11/12/2026).
+_CLAUSE_ATRASO = (
+    "DO ATRASO NO PAGAMENTO",
+    "Em caso de atraso no pagamento de qualquer valor devido por este instrumento, "
+    "incidirão, sobre o valor vencido: multa moratória de {late_fee_percent}%, juros "
+    "moratórios de {late_interest_percent_month}% ao mês, proporcionais aos dias de "
+    "atraso, e correção monetária pelo índice oficial aplicável, desde o vencimento "
+    "até o efetivo pagamento, sem prejuízo da cobrança do valor principal. Os "
+    "percentuais são o padrão desta minuta e podem ser ajustados pelas partes antes "
+    "da assinatura.",
+)
+_CLAUSE_LGPD = (
+    "DA PROTEÇÃO DE DADOS (LGPD)",
+    "Os dados pessoais trocados para este instrumento serão tratados apenas para "
+    "viabilizar sua celebração, execução e cumprimento, com base na execução do "
+    "contrato e nos procedimentos preliminares a pedido do titular, limitados ao "
+    "necessário e com acesso restrito às pessoas envolvidas. O compartilhamento "
+    "ocorrerá somente quando necessário à execução (por exemplo, assinatura, "
+    "pagamento e prestadores envolvidos) ou exigido por lei/autoridade competente. "
+    "Os dados serão mantidos pelo prazo necessário ao cumprimento deste instrumento "
+    "e de obrigações legais, bem como ao exercício regular de direitos, e depois "
+    "eliminados ou anonimizados quando cabível. O titular pode solicitar às partes, "
+    "pelos canais combinados, acesso, correção e demais direitos previstos na LGPD, "
+    "observadas as hipóteses legais de conservação.",
+)
+# Foro equilibrado: domicílio da parte demandada não privilegia quem gera a
+# minuta nem a Parte A; segue a lógica geral de competência e preserva foro
+# legalmente inderrogável. Locação usa a comarca da situação do imóvel
+# (prova/vistoria locais), com a mesma ressalva.
+_CLAUSE_FORO = (
+    "DO FORO",
+    "Fica eleito o foro da comarca do domicílio da parte demandada para dirimir "
+    "controvérsias decorrentes deste instrumento, ressalvadas as hipóteses de "
+    "competência legal inderrogável ou de foro legalmente competente diverso. Antes "
+    "da assinatura, as partes podem substituir esta cláusula por foro específico que "
+    "combinarem expressamente.",
+)
+_CLAUSE_FORO_LOCACAO = (
+    "DO FORO",
+    "Fica eleito o foro da comarca da situação do imóvel para dirimir controvérsias "
+    "decorrentes desta locação, ressalvadas as hipóteses de competência legal "
+    "inderrogável ou de foro legalmente competente diverso. Antes da assinatura, as "
+    "partes podem substituir esta cláusula por foro específico que combinarem "
+    "expressamente, observado o que a lei permitir.",
+)
 _TERM = [
     _f("start_date", "Data de início", type="date"),
     _f("end_date", "Data de término / vencimento", type="date"),
@@ -91,7 +174,7 @@ _TERM = [
 TEMPLATES: List[Dict[str, Any]] = [
     {
         "id": "prestacao-servicos",
-        "version": 1,
+        "version": 2,
         "title": "Contrato de Prestação de Serviços",
         "profile": "empresa",
         "profile_label": "Empresa / prestadora",
@@ -99,24 +182,29 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "CONTRATANTE",
         "party_b_role": "CONTRATADO(A)",
         "summary_field": "scope",
-        "fields": _PARTIES + [
+        "fields": _parties(True, True) + [
             _f("scope", "Serviços contratados (escopo)", type="textarea", max_length=3000),
             _f("amount", "Valor total (R$)", type="money"),
             _f("payment_terms", "Forma e prazos de pagamento", type="textarea", max_length=1000),
-        ] + _TERM + [
-            _f("termination_notice_days", "Aviso prévio para rescisão (dias)", type="integer", required=False),
+        ] + _LATE_FIELDS + _TERM + [
+            _f("termination_notice_days", "Aviso prévio para rescisão (dias)", type="integer",
+               required=False, placeholder="Padrão: 30", default="30",
+               help="Padrão da minuta: 30 dias. Ajuste se combinarem outro prazo."),
         ],
         "clauses": [
             ("DO OBJETO", "O(A) CONTRATADO(A) prestará ao(à) CONTRATANTE os seguintes serviços: {scope}"),
             ("DO VALOR E DO PAGAMENTO", "Pelos serviços, o(a) CONTRATANTE pagará {amount}, nas seguintes condições: {payment_terms}"),
+            _CLAUSE_ATRASO,
             ("DO PRAZO", "Este contrato vigora de {start_date} a {end_date}, podendo ser renovado por acordo escrito entre as partes."),
             ("DA RESCISÃO", "Qualquer parte pode rescindir mediante aviso prévio de {termination_notice_days} dias, sem prejuízo do pagamento pelos serviços já prestados."),
             ("DAS OBRIGAÇÕES", "As partes atuarão com boa-fé, fornecendo as informações necessárias e cumprindo os prazos combinados."),
+            _CLAUSE_LGPD,
+            _CLAUSE_FORO,
         ],
     },
     {
         "id": "honorarios-advocaticios",
-        "version": 1,
+        "version": 2,
         "title": "Contrato de Honorários Advocatícios",
         "profile": "advogado",
         "profile_label": "Advogado(a) / escritório",
@@ -124,25 +212,30 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "CLIENTE",
         "party_b_role": "ADVOGADO(A) / ESCRITÓRIO",
         "summary_field": "scope",
-        "fields": _PARTIES + [
+        "fields": _parties(True, True) + [
             _f("scope", "Objeto da atuação (área, demanda, limites)", type="textarea", max_length=3000,
                help="Descreva o que está incluído e o que não está. Evite dados sensíveis desnecessários."),
-            _f("case_reference", "Referência do caso/processo (opcional)", required=False),
+            _f("case_reference", "Referência do caso/processo (opcional)", required=False,
+               default="não informada"),
             _f("amount", "Honorários fixos (R$)", type="money"),
             _f("payment_terms", "Forma e prazos de pagamento", type="textarea", max_length=1000),
-            _f("success_fee", "Honorários de êxito, se houver (opcional)", required=False, max_length=500),
-        ] + _TERM,
+            _f("success_fee", "Honorários de êxito, se houver (opcional)", required=False,
+               max_length=500, default="não pactuados neste instrumento"),
+        ] + _LATE_FIELDS + _TERM,
         "clauses": [
             ("DO OBJETO", "O(A) ADVOGADO(A)/ESCRITÓRIO prestará serviços jurídicos consistentes em: {scope} Referência indicada pelas partes: {case_reference}."),
             ("DOS HONORÁRIOS", "O(A) CLIENTE pagará honorários fixos de {amount}, nas seguintes condições: {payment_terms} Honorários de êxito pactuados: {success_fee}."),
+            _CLAUSE_ATRASO,
             ("DA VIGÊNCIA", "Este contrato vigora de {start_date} a {end_date}, ou até a conclusão do objeto, o que ocorrer primeiro, salvo acordo diverso por escrito."),
             ("DA COLABORAÇÃO", "O(A) CLIENTE fornecerá documentos e informações verdadeiros e tempestivos; o(a) ADVOGADO(A) manterá o cliente informado sobre o andamento, nos canais combinados."),
             ("DA RESCISÃO", "A rescisão antecipada não afasta o pagamento pelos serviços já prestados nem os honorários proporcionais cabíveis."),
+            _CLAUSE_LGPD,
+            _CLAUSE_FORO,
         ],
     },
     {
         "id": "locacao-residencial",
-        "version": 1,
+        "version": 2,
         "title": "Contrato de Locação Residencial",
         "profile": "imovel",
         "profile_label": "Locação / imóvel",
@@ -150,26 +243,49 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "LOCADOR(A)",
         "party_b_role": "LOCATÁRIO(A)",
         "summary_field": "property_address",
-        "fields": _PARTIES + [
+        "fields": _parties(True, True) + [
             _f("property_address", "Endereço do imóvel", max_length=400),
             _f("amount", "Aluguel mensal (R$)", type="money"),
             _f("due_day", "Dia de vencimento do aluguel (1–28)", type="integer"),
             _f("guarantee", "Garantia", type="select",
                options=["caução", "fiador", "seguro-fiança", "sem garantia pactuada"]),
+            _f("guarantee_details", "Valor da caução ou dados da garantia (se houver)",
+               required=False, max_length=300,
+               placeholder="Ex.: caução de R$ 4.000,00 / fiador: nome e CPF",
+               default="não informado — preencher se houver garantia",
+               help="Se a garantia for caução em dinheiro, informe o valor; ele deve respeitar o teto legal aplicável."),
+            _f("charges_terms", "Encargos: quem paga o quê (IPTU, condomínio, utilidades)",
+               type="textarea", required=False, max_length=1000,
+               default=("utilidades de consumo (água, energia, gás e internet) e despesas "
+                        "ordinárias de condomínio pelo(a) LOCATÁRIO(A) durante a locação; "
+                        "despesas extraordinárias de condomínio e IPTU pelo(a) LOCADOR(A), "
+                        "salvo pacto expresso diverso registrado neste campo"),
+               help="Padrão da minuta já vem preenchido se deixar vazio. Edite para refletir o combinado."),
+            _f("inspection_terms", "Vistoria de entrada e saída", type="textarea",
+               required=False, max_length=1000,
+               default=("laudo de vistoria com fotos, assinado pelas partes na entrada e na "
+                        "saída, anexado a este contrato; divergências devem ser comunicadas "
+                        "por escrito em até 5 dias do recebimento das chaves"),
+               help="Padrão da minuta já vem preenchido se deixar vazio. Guarde o laudo junto ao contrato."),
             _f("adjustment", "Reajuste anual (índice combinado)", required=False, max_length=120,
-               placeholder="Ex.: IPCA"),
-        ] + _TERM,
+               placeholder="Ex.: IPCA", default="índice oficial aplicável, na forma da lei"),
+        ] + _LATE_FIELDS + _TERM,
         "clauses": [
-            ("DO OBJETO", "O(A) LOCADOR(A) loca ao(à) LOCATÁRIO(A), para fins residenciais, o imóvel situado em {property_address}."),
-            ("DO ALUGUEL", "O aluguel mensal é de {amount}, com vencimento no dia {due_day} de cada mês. Reajuste anual combinado: {adjustment}."),
-            ("DO PRAZO", "A locação vigora de {start_date} a {end_date}."),
-            ("DA GARANTIA", "Garantia pactuada entre as partes: {guarantee}."),
-            ("DA CONSERVAÇÃO", "O(A) LOCATÁRIO(A) conservará o imóvel e o devolverá nas condições recebidas, ressalvado o desgaste natural de uso."),
+            ("DO OBJETO", "O(A) LOCADOR(A) loca ao(à) LOCATÁRIO(A), para fins residenciais, o imóvel situado em {property_address}. A sublocação, a cessão ou o empréstimo do imóvel, total ou parcial, dependem de autorização prévia e escrita do(a) LOCADOR(A)."),
+            ("DO ALUGUEL E DO REAJUSTE", "O aluguel mensal é de {amount}, com vencimento no dia {due_day} de cada mês. Reajuste anual combinado: {adjustment}, na periodicidade e forma permitidas pela lei."),
+            ("DOS ENCARGOS", "Encargos pactuados: {charges_terms}. Cada parte pagará os encargos que lhe couberem nos respectivos vencimentos e apresentará os comprovantes quando solicitados."),
+            ("DO PRAZO, DA RENOVAÇÃO E DA DENÚNCIA", "A locação vigora de {start_date} a {end_date}. Renovação, prorrogação, denúncia, retomada, desocupação e demais efeitos do término do prazo observarão a Lei do Inquilinato (Lei nº 8.245/1991) e o que as partes pactuarem por escrito, sem que esta minuta substitua as regras legais aplicáveis ao prazo escolhido. Na devolução antecipada pelo(a) LOCATÁRIO(A), eventual multa será proporcional ao período restante do contrato, quando cabível nos termos da lei e do pactuado."),
+            ("DA GARANTIA", "Garantia pactuada entre as partes: {guarantee}. Detalhes informados: {guarantee_details}. Se a garantia for caução em dinheiro, o valor não poderá exceder o teto legal aplicável e será restituído ao término da locação, após a entrega das chaves e a verificação do imóvel, deduzidos apenas débitos comprovados de aluguel, encargos e danos, com a correção prevista em lei. É vedada a exigência de mais de uma modalidade de garantia para a mesma locação, nos termos da lei."),
+            ("DA VISTORIA E DA CONSERVAÇÃO", "Vistoria pactuada: {inspection_terms}. O(A) LOCATÁRIO(A) conservará o imóvel, comunicará com brevidade danos e necessidades de reparo de responsabilidade do(a) LOCADOR(A) e o devolverá nas condições recebidas, ressalvado o desgaste natural de uso, com a entrega de todas as chaves e acessórios recebidos."),
+            ("DAS BENFEITORIAS", "Benfeitorias e alterações no imóvel dependem de autorização prévia e escrita do(a) LOCADOR(A), ressalvadas as necessárias e urgentes para conservar o imóvel, que devem ser comunicadas de imediato. Indenização, retenção ou incorporação das benfeitorias ao imóvel observarão a Lei do Inquilinato e o acordo escrito das partes; benfeitorias meramente voluptuárias não geram, por si só, direito a indenização."),
+            _CLAUSE_ATRASO,
+            _CLAUSE_LGPD,
+            _CLAUSE_FORO_LOCACAO,
         ],
     },
     {
         "id": "nda-confidencialidade",
-        "version": 1,
+        "version": 2,
         "title": "Acordo de Confidencialidade (NDA)",
         "profile": "empresa",
         "profile_label": "Empresa / parceria",
@@ -177,7 +293,7 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "PARTE DIVULGADORA",
         "party_b_role": "PARTE RECEPTORA",
         "summary_field": "purpose",
-        "fields": _PARTIES + [
+        "fields": _parties(False, False) + [
             _f("purpose", "Finalidade do compartilhamento", type="textarea", max_length=2000),
             _f("confidentiality_months", "Prazo de confidencialidade (meses)", type="integer"),
         ] + _TERM,
@@ -187,11 +303,13 @@ TEMPLATES: List[Dict[str, Any]] = [
             ("DO PRAZO", "O dever de confidencialidade vigora de {start_date} a {end_date} e permanece por {confidentiality_months} meses após o término, salvo acordo diverso."),
             ("DAS EXCEÇÕES", "Não são confidenciais informações públicas sem culpa da receptora, já conhecidas por ela, ou cuja divulgação seja exigida por lei ou ordem competente."),
             ("DA DEVOLUÇÃO", "Ao término, a PARTE RECEPTORA devolverá ou eliminará as informações recebidas, quando solicitado."),
+            _CLAUSE_LGPD,
+            _CLAUSE_FORO,
         ],
     },
     {
         "id": "consentimento-clinica-administrativo",
-        "version": 1,
+        "version": 2,
         "title": "Termo de Consentimento — Clínica (administrativo)",
         "profile": "clinica",
         "profile_label": "Clínica / consultório",
@@ -199,22 +317,32 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "CLÍNICA / PROFISSIONAL",
         "party_b_role": "PACIENTE / RESPONSÁVEL",
         "summary_field": "administrative_purpose",
-        "fields": _PARTIES + [
+        "fields": _parties(True, False) + [
             _f("administrative_purpose", "Finalidade administrativa do termo", type="textarea", max_length=2000,
                help="Ex.: comunicação de agendamentos, envio de documentos e cobranças. Não inclua diagnóstico ou prontuário."),
             _f("communication_channels", "Canais autorizados de contato", max_length=300,
                placeholder="Ex.: WhatsApp e e-mail informados no cadastro"),
+            _f("legal_guardian", "Responsável legal, se paciente menor ou incapaz (nome e vínculo)",
+               required=False, max_length=300,
+               placeholder="Ex.: Maria Silva, mãe",
+               default="não aplicável — paciente assina por si",
+               help="Preencha quando quem assina é responsável por menor ou incapaz."),
+            _f("legal_guardian_document", "Responsável legal — CPF (se houver responsável)",
+               required=False, max_length=32,
+               help="Recomendado quando há responsável legal. Só conferimos o formato (11 ou 14 dígitos)."),
         ] + _TERM,
         "clauses": [
             ("DA FINALIDADE ADMINISTRATIVA", "Este termo trata apenas de: {administrative_purpose} Não substitui prontuário, anamnese ou consentimento clínico específico para procedimentos."),
             ("DA COMUNICAÇÃO", "O(A) PACIENTE/RESPONSÁVEL autoriza contato pelos canais: {communication_channels}, para fins administrativos relacionados ao atendimento."),
-            ("DOS DADOS", "Os dados pessoais serão tratados apenas para as finalidades deste termo e da prestação do serviço, com acesso restrito à equipe envolvida."),
-            ("DA VIGÊNCIA E REVOGAÇÃO", "Este consentimento vigora de {start_date} a {end_date} e pode ser revogado a qualquer tempo por comunicação à clínica, sem prejuízo dos tratamentos já realizados com base nele."),
+            ("DOS DADOS PESSOAIS E SENSÍVEIS (LGPD)", "Dados de saúde são dados pessoais sensíveis e serão tratados com cautela redobrada, apenas para as finalidades deste termo e da prestação do serviço, com acesso restrito à equipe envolvida e medidas de segurança proporcionais. Para a comunicação administrativa aqui autorizada, a base legal é o consentimento do(a) PACIENTE/RESPONSÁVEL, manifestado neste termo de forma livre e destacada; tratamentos indispensáveis à prestação do serviço de saúde, ao cumprimento de obrigação legal/regulatória ou à tutela da saúde observarão as bases legais próprias previstas na LGPD, sem depender deste consentimento. O compartilhamento ocorrerá somente quando necessário ao atendimento ou à administração dele (por exemplo, equipe envolvida, operadora/plano, laboratórios e prestadores), quando autorizado ou quando exigido por lei/autoridade competente; os dados não serão vendidos. Os dados serão mantidos pelo prazo necessário às finalidades e aos prazos legais/regulatórios de guarda de documentos de saúde aplicáveis, e depois eliminados ou anonimizados quando cabível. O(A) PACIENTE/RESPONSÁVEL pode solicitar à clínica, pelos canais combinados, acesso, correção e demais direitos previstos na LGPD, observadas as hipóteses legais de conservação."),
+            ("DO RESPONSÁVEL LEGAL", "Responsável legal indicado: {legal_guardian}, CPF/CNPJ {legal_guardian_document}. Se o(a) paciente for menor ou incapaz, este termo deve ser assinado por seu responsável legal, que declara ter poderes para representá-lo(a) para as finalidades administrativas aqui descritas e se compromete a apresentar comprovação se a clínica solicitar. O tratamento de dados do menor observará seu melhor interesse."),
+            ("DA VIGÊNCIA E REVOGAÇÃO", "Este consentimento vigora de {start_date} a {end_date} e pode ser revogado a qualquer tempo por comunicação à clínica, com efeitos para o futuro, sem prejuízo dos tratamentos já realizados com base nele e das conservações exigidas por lei."),
+            _CLAUSE_FORO,
         ],
     },
     {
         "id": "sindico-prestador-condominio",
-        "version": 1,
+        "version": 2,
         "title": "Contrato de Prestação de Serviços ao Condomínio",
         "profile": "sindico",
         "profile_label": "Síndico / condomínio",
@@ -222,25 +350,28 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "CONDOMÍNIO",
         "party_b_role": "PRESTADOR(A)",
         "summary_field": "scope",
-        "fields": _PARTIES + [
+        "fields": _parties(True, True) + [
             _f("condominium_name", "Nome do condomínio", max_length=300),
             _f("scope", "Serviços contratados", type="textarea", max_length=3000),
             _f("amount", "Valor (R$)", type="money"),
             _f("periodicity", "Periodicidade", type="select",
                options=["mensal", "por serviço executado", "único"]),
             _f("payment_terms", "Forma e prazos de pagamento", type="textarea", max_length=1000),
-        ] + _TERM,
+        ] + _LATE_FIELDS + _TERM,
         "clauses": [
             ("DO OBJETO", "O(A) PRESTADOR(A) executará para o condomínio {condominium_name} os seguintes serviços: {scope}"),
             ("DO VALOR", "O valor pactuado é de {amount}, periodicidade {periodicity}, nas seguintes condições: {payment_terms}"),
+            _CLAUSE_ATRASO,
             ("DO PRAZO", "Este contrato vigora de {start_date} a {end_date}, podendo ser renovado por acordo escrito, observada a aprovação condominial quando exigida."),
             ("DAS OBRIGAÇÕES", "O(A) PRESTADOR(A) executará os serviços com diligência e comunicará intercorrências ao síndico/administradora; o CONDOMÍNIO fornecerá acesso e informações necessários."),
             ("DA RESCISÃO", "A rescisão antecipada deve ser comunicada por escrito, sem prejuízo do pagamento pelos serviços já executados."),
+            _CLAUSE_LGPD,
+            _CLAUSE_FORO,
         ],
     },
     {
         "id": "proposta-autonomo-prestadora",
-        "version": 1,
+        "version": 2,
         "title": "Proposta Comercial com Aceite",
         "profile": "autonomo",
         "profile_label": "Autônomo / prestadora",
@@ -248,20 +379,23 @@ TEMPLATES: List[Dict[str, Any]] = [
         "party_a_role": "CLIENTE",
         "party_b_role": "PRESTADOR(A)",
         "summary_field": "scope",
-        "fields": _PARTIES + [
+        "fields": _parties(False, False) + [
             _f("scope", "Escopo da proposta (entregas incluídas)", type="textarea", max_length=3000),
             _f("amount", "Valor total (R$)", type="money"),
             _f("payment_terms", "Forma e prazos de pagamento", type="textarea", max_length=1000),
             _f("delivery_deadline", "Prazo de entrega após o aceite", max_length=200,
                placeholder="Ex.: 15 dias úteis"),
             _f("validity_days", "Validade da proposta (dias)", type="integer"),
-        ] + _TERM,
+        ] + _LATE_FIELDS + _TERM,
         "clauses": [
             ("DA PROPOSTA", "O(A) PRESTADOR(A) propõe ao(à) CLIENTE: {scope}"),
             ("DO VALOR", "O valor total é de {amount}, nas seguintes condições: {payment_terms}"),
+            _CLAUSE_ATRASO,
             ("DA ENTREGA", "Prazo de entrega após o aceite: {delivery_deadline}. Período previsto de execução: de {start_date} a {end_date}."),
             ("DA VALIDADE E DO ACEITE", "Esta proposta vale por {validity_days} dias. A assinatura/aceite do(a) CLIENTE transforma esta proposta em contrato entre as partes, nos termos aqui descritos."),
             ("DO ESCOPO", "Itens não descritos no escopo serão orçados separadamente, mediante acordo escrito."),
+            _CLAUSE_LGPD,
+            _CLAUSE_FORO,
         ],
     },
 ]
@@ -340,6 +474,37 @@ def _format_date(value: Any) -> Tuple[str, dt.date]:
     return parsed.strftime("%d/%m/%Y"), parsed
 
 
+_PERCENT_CAPS = {"late_fee_percent": Decimal("10"),
+                 "late_interest_percent_month": Decimal("2")}
+_DOCUMENT_KEYS = {"party_a_document", "party_b_document", "legal_guardian_document"}
+
+
+def _format_percent(key: str, value: Any) -> str:
+    raw = str(value).strip().replace("%", "").strip()
+    if "," in raw:
+        raw = raw.replace(".", "").replace(",", ".")
+    try:
+        number = Decimal(raw)
+    except InvalidOperation:
+        raise ContractTemplateError("Percentual inválido.")
+    cap = _PERCENT_CAPS.get(key, Decimal("100"))
+    if number < 0 or number > cap:
+        raise ContractTemplateError(
+            f"Percentual fora do intervalo permitido (0 a {cap}%).")
+    text = format(number.normalize(), "f") if number else "0"
+    return text.replace(".", ",")
+
+
+def _validate_document(value: str) -> str:
+    # Só formato: 11 (CPF) ou 14 (CNPJ) dígitos, sem conferir cadastro oficial.
+    if re.search(r"[^\d.\-/ ]", value):
+        raise ContractTemplateError("CPF/CNPJ deve conter apenas números e pontuação.")
+    digits = re.sub(r"\D", "", value)
+    if len(digits) not in (11, 14) or len(set(digits)) == 1:
+        raise ContractTemplateError("CPF/CNPJ deve ter 11 ou 14 dígitos.")
+    return value
+
+
 def validate_fields(template: Dict[str, Any], raw: Any) -> Dict[str, str]:
     """Valida e formata os campos. Retorna só strings prontas p/ renderizar."""
     if not isinstance(raw, dict):
@@ -359,11 +524,15 @@ def validate_fields(template: Dict[str, Any], raw: Any) -> Dict[str, str]:
         if value is None or (isinstance(value, str) and not value.strip()):
             if field["required"]:
                 errors[key] = "campo obrigatório"
-            else:
+                continue
+            if "default" not in field:
                 values[key] = "não informado"
-            continue
+                continue
+            value = field["default"]  # padrão editável da minuta
         try:
-            if field["type"] == "money":
+            if field["type"] == "percent":
+                values[key] = _format_percent(key, value)
+            elif field["type"] == "money":
                 values[key] = _format_money(value)
             elif field["type"] == "date":
                 values[key], parsed_dates[key] = _format_date(value)
@@ -381,6 +550,8 @@ def validate_fields(template: Dict[str, Any], raw: Any) -> Dict[str, str]:
                 values[key] = choice
             else:
                 values[key] = _clean_text(value, field["max_length"])
+                if key in _DOCUMENT_KEYS:
+                    values[key] = _validate_document(values[key])
         except ContractTemplateError as exc:
             errors[key] = str(exc)
     if "start_date" in parsed_dates and "end_date" in parsed_dates:
@@ -420,6 +591,14 @@ def render_text(template: Dict[str, Any], values: Dict[str, str],
         "",
         "______________________________",
         f"{values['party_b_name']} ({template['party_b_role']})",
+        "",
+        "TESTEMUNHAS (opcionais)",
+        "",
+        "______________________________",
+        "Testemunha 1 — nome e CPF:",
+        "",
+        "______________________________",
+        "Testemunha 2 — nome e CPF:",
         "",
         f"Modelo DocWallet: {template['id']} v{template['version']} (catálogo {CATALOG_VERSION}).",
         DISCLAIMER,
@@ -522,12 +701,13 @@ def render_pdf(title: str, content: str) -> bytes:
 
 # ------------------------------------------------------------- rotas -------
 def contract_templates_enabled() -> bool:
-    """Flag dos modelos de contrato: OFF por padrão (rodada 2).
+    """Flag dos modelos de contrato: OFF por padrão.
 
-    As cláusulas dos 7 modelos são minutas ainda NÃO aprovadas pelo
-    Henrique. Ligar = setar DOCWALLET_CONTRACT_TEMPLATES_ENABLED=true no
-    ambiente, depois dessa aprovação. Sem a env, toda rota deste módulo
-    responde 503 e nada muda para quem já usa o DocWallet.
+    Cláusulas completadas e aprovadas por Henrique em 11/12/2026, como
+    minutas padrão sem revisão jurídica externa. A aprovação das cláusulas
+    NÃO liga a flag: ligar = setar DOCWALLET_CONTRACT_TEMPLATES_ENABLED=true
+    no ambiente, em operação separada (merge/rebase, deploy e teste ponta a
+    ponta antes). Sem a env, toda rota deste módulo responde 503.
     """
     return os.environ.get(
         "DOCWALLET_CONTRACT_TEMPLATES_ENABLED", "false").lower() == "true"
