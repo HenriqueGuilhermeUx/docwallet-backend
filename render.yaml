@@ -9,16 +9,20 @@ services:
     runtime: docker
     plan: starter
     dockerfilePath: ./Dockerfile
-    # Disco persistente original do blueprint (30/06), reposto em 11/12:
-    # Henrique confirmou que o disco /data EXISTE no painel. Mesmo nome e
-    # mountPath = adota o disco existente do serviço (um disco/serviço),
-    # sync no-op p/ o disco. sizeGB 10 só vale se o tamanho atual for
-    # <= 10 GB: disco não reduz; se o painel mostrar > 10 GB, subir este
-    # valor p/ >= atual ANTES de merge/sync, senão o sync pode falhar.
+    # Disco persistente original do blueprint (30/06), reposto em 11/12.
+    # Painel Render confirmado 11/12: disco /data EXISTE, 1 GB, uso
+    # ~0 MB, Auto Sync do Blueprint LIGADO, runtime atual Python 3
+    # Starter. Mesmo nome e mountPath = adota o disco existente do
+    # serviço (um disco/serviço). sizeGB 1 = tamanho atual: sem resize
+    # e sem custo novo (não declarar 10, que expandiria/cobraria mais).
+    # ATENÇÃO: com Auto Sync ligado, o merge desta PR dispara sync +
+    # deploy automaticamente, incluindo a troca Python -> Docker.
+    # Merge só com smoke plan pronto (health, documento antigo em
+    # /data, OCR de foto, restart mantendo arquivo).
     disk:
       name: docwallet-files
       mountPath: /data
-      sizeGB: 10
+      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
