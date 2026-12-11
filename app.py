@@ -1508,6 +1508,16 @@ from dw_nexoffice_upload import install_nexoffice_upload_bridge as _dw_install_n
 _dw_install_nexoffice_upload_bridge(app, db, User, Document, error_response, audit)
 # END_DW_NEXOFFICE_UPLOAD_INSTALL
 
+# BEGIN_DW_CONTRACT_TEMPLATES_INSTALL
+# Rodada 2 (11/12): fiação dos contratos por modelo (frente C).
+# DESLIGADO por padrão: as rotas só respondem com
+# DOCWALLET_CONTRACT_TEMPLATES_ENABLED=true no ambiente, e só depois de o
+# Henrique revisar/aprovar as cláusulas dos 7 modelos (minutas, ainda NÃO
+# aprovadas). Merge/deploy deste bloco, sozinho, não expõe rota nova.
+from dw_contract_templates import install_contract_templates as _dw_install_contract_templates
+_dw_install_contract_templates(app, db, Contract, Document, require_auth, error_response, audit, UPLOAD_DIR, document_to_dict)
+# END_DW_CONTRACT_TEMPLATES_INSTALL
+
 
 
 

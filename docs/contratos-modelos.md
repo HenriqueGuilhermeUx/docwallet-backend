@@ -45,10 +45,13 @@ na tela de sucesso (`cross_sell`).
 | `POST /api/contracts/generate` | sim | grava contrato + PDF Document, devolve próximo passo de assinatura |
 | `GET /api/contracts/<id>/document.pdf` | sim (dono) | PDF formatado do contrato guardado |
 
-Kill-switch: `DOCWALLET_CONTRACT_TEMPLATES_ENABLED` (default `true`; só o
-nome — nenhum valor novo em produção neste PR).
+Flag: `DOCWALLET_CONTRACT_TEMPLATES_ENABLED` — **OFF por padrão** (rodada 2;
+só o nome — nenhum valor novo em produção neste PR). Sem a env = `true`,
+toda rota deste módulo responde 503. Só ligar depois de o Henrique
+revisar/aprovar as cláusulas dos 7 modelos (**minutas, ainda NÃO
+aprovadas**).
 
-## Fiação (edição mínima em arquivo compartilhado — aplicar no merge)
+## Fiação (FEITA na rodada 2, nesta branch)
 
 Em `app.py`, junto aos outros blocos `BEGIN_DW_*_INSTALL`, antes do
 `if __name__ == "__main__":`:
@@ -60,9 +63,14 @@ _dw_install_contract_templates(app, db, Contract, Document, require_auth, error_
 # END_DW_CONTRACT_TEMPLATES_INSTALL
 ```
 
-> Este PR draft traz só arquivos novos. A fiação acima é a única edição em
-> arquivo compartilhado e ficou documentada aqui para ser aplicada com
-> auditoria no merge, sem colidir com as frentes A/B.
+> Rodada 2: bloco acima aplicado em `app.py` (depois do
+> `BEGIN_DW_NEXOFFICE_UPLOAD_INSTALL`, antes do `__main__`), com a flag
+> OFF por padrão. Conflito provável no merge com a PR #41 (frente A), que
+> insere o `BEGIN_DW_TININDO_INSTALL` no mesmo ponto do `app.py`:
+> resolução é manter os DOIS blocos, em qualquer ordem (installers
+> independentes). Ordem sugerida: mergear #41 → rebase desta branch →
+> manter ambos → só então avaliar ligar a flag (após revisão das
+> cláusulas).
 
 ## Dependência da frente A (assinar o PDF real)
 

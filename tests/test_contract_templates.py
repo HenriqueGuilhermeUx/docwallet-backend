@@ -5,9 +5,11 @@ Rodar: python3 -m unittest tests.test_contract_templates -v
 """
 import datetime as dt
 import hashlib
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -16,6 +18,7 @@ from dw_contract_templates import (  # noqa: E402
     ContractTemplateError,
     build_contract,
     catalog,
+    contract_templates_enabled,
     render_pdf,
 )
 
@@ -135,6 +138,19 @@ class BuildTest(unittest.TestCase):
         built = build_contract("consentimento-clinica-administrativo",
                                CASES["consentimento-clinica-administrativo"], today=TODAY)
         self.assertIn("Não substitui prontuário", built["content"])
+
+
+class FlagTest(unittest.TestCase):
+    def test_flag_off_by_default_until_clauses_approved(self):
+        # Rodada 2: sem a env, desligado; só "true" explícito liga.
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(contract_templates_enabled())
+        with patch.dict(os.environ,
+                        {"DOCWALLET_CONTRACT_TEMPLATES_ENABLED": "true"}):
+            self.assertTrue(contract_templates_enabled())
+        with patch.dict(os.environ,
+                        {"DOCWALLET_CONTRACT_TEMPLATES_ENABLED": "1"}):
+            self.assertFalse(contract_templates_enabled())
 
 
 if __name__ == "__main__":

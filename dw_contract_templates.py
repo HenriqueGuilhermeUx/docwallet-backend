@@ -521,6 +521,18 @@ def render_pdf(title: str, content: str) -> bytes:
 
 
 # ------------------------------------------------------------- rotas -------
+def contract_templates_enabled() -> bool:
+    """Flag dos modelos de contrato: OFF por padrão (rodada 2).
+
+    As cláusulas dos 7 modelos são minutas ainda NÃO aprovadas pelo
+    Henrique. Ligar = setar DOCWALLET_CONTRACT_TEMPLATES_ENABLED=true no
+    ambiente, depois dessa aprovação. Sem a env, toda rota deste módulo
+    responde 503 e nada muda para quem já usa o DocWallet.
+    """
+    return os.environ.get(
+        "DOCWALLET_CONTRACT_TEMPLATES_ENABLED", "false").lower() == "true"
+
+
 def install_contract_templates(app, db, Contract, Document, require_auth,
                                error_response, audit, upload_dir,
                                document_to_dict=None):
@@ -535,8 +547,7 @@ def install_contract_templates(app, db, Contract, Document, require_auth,
 
     from flask import jsonify, request, send_file
 
-    def enabled():
-        return os.environ.get("DOCWALLET_CONTRACT_TEMPLATES_ENABLED", "true").lower() == "true"
+    enabled = contract_templates_enabled
 
     def guard():
         if not enabled():
