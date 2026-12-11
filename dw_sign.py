@@ -419,6 +419,24 @@ def install_sign(app, db, auth_required, fail, log):
             return fail('Solicitação de assinatura cancelada.', 410)
         if party.status == 'signed':
             return fail('Esta parte já assinou.', 400)
+        # Pedido ICP da API de serviço não tem fallback eletrônico:
+        # só conclui via sessão Lacuna (PAdES) sobre o PDF original.
+        try:
+            savepoint = db.session.begin_nested()
+            try:
+                intent = db.session.execute(text(
+                    "SELECT mode FROM dw_service_signature_intents "
+                    "WHERE request_id = :r LIMIT 1"), {"r": req.id}).first()
+                savepoint.commit()
+            except Exception:
+                savepoint.rollback()
+                intent = None
+        except Exception:
+            intent = None
+        if intent and intent[0] == 'icp':
+            return fail('Este pedido exige assinatura ICP-Brasil (Lacuna/PAdES); '
+                        'aceite eletrônico não é aceito.', 409,
+                        {'code': 'icp_required'})
         signed_name = clean_text(body.get('signed_name') or body.get('name') or '', 180)
         signed_email = clean_text(body.get('signed_email') or body.get('email') or party.email or '', 180).lower()
         signed_cpf = clean_text(body.get('signed_cpf') or body.get('cpf') or '', 40)

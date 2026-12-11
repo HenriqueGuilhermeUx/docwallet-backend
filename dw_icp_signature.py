@@ -367,7 +367,10 @@ def install_icp_signature(app, db, auth_required, fail, log):
         return dt.datetime.utcnow()
 
     def iso(value):
-        return value.isoformat() + "Z" if value else None
+        if not value:
+            return None
+        # SQLite devolve TIMESTAMP como string em SQL cru.
+        return value if isinstance(value, str) else value.isoformat() + "Z"
 
     def row(sql: str, params: Dict[str, Any]):
         return db.session.execute(text(sql), params).mappings().first()
@@ -539,7 +542,33 @@ def install_icp_signature(app, db, auth_required, fail, log):
             payload["provider"] = result["provider_payload"]
         return payload
 
-    def create_or_reuse_session(req, party, user_id=None):
+    def service_intent(request_id):
+        """Intent da API de serviço (dw_service_api), se existir."""
+        try:
+            found = row(
+                "SELECT mode, status, workspace_ref FROM "
+                "dw_service_signature_intents WHERE request_id = :r LIMIT 1",
+                {"r": request_id})
+        except Exception:
+            db.session.rollback()
+            return None
+        return dict(found) if found else None
+
+    def create_or_reuse_session(req, party, user_id=None, consume_plan=True,
+                                require_configured=False, require_real_pdf=False):
+        # Pedido ICP da API de serviço: quota já medida na conta/workspace
+        # (não consome franquia do dono de novo), PDF real obrigatório e
+        # provedor configurado obrigatório — sem provider_required/texto.
+        intent = service_intent(req["id"])
+        if intent and intent["mode"] == "icp":
+            consume_plan = False
+            require_configured = True
+            require_real_pdf = True
+        if require_configured and not provider_is_configured():
+            raise LacunaProviderError(
+                "Assinatura ICP-Brasil indisponível: Lacuna Rest PKI não "
+                "configurada/habilitada neste ambiente. Nenhum fallback "
+                "eletrônico/texto foi aplicado.")
         existing = (
             IcpSignatureSession.query
             .filter_by(request_id=req["id"], party_code=party["code"])
@@ -547,7 +576,7 @@ def install_icp_signature(app, db, auth_required, fail, log):
             .first()
         )
         reusable = {"awaiting_external_signature", "processing", "completed"}
-        if not provider_is_configured():
+        if not provider_is_configured() and not require_configured:
             reusable.add("provider_required")
         if existing and existing.status in reusable:
             return existing
@@ -562,7 +591,11 @@ def install_icp_signature(app, db, auth_required, fail, log):
         if found:
             pdf_bytes, source = found
             pdf_filename, source_sha = source["filename"], source["sha256"]
-        if provider_is_configured():
+        elif require_real_pdf:
+            raise LacunaProviderError(
+                "Pedido ICP sem PDF original armazenado; sessão não criada "
+                "(texto regenerado não é aceito).")
+        if provider_is_configured() and consume_plan:
             import dw_plans
             # Cada sessão ICP nova tem custo no provedor: conta na franquia de quem enviou.
             dw_plans.consume(req["user_id"], "icp")
@@ -656,10 +689,13 @@ def install_icp_signature(app, db, auth_required, fail, log):
         return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
     def insert_event(request_id, party_id, event_type, payload):
+        # CAST JSONB só no Postgres; no SQLite ele mutilava o payload ('0').
+        payload_expr = ("CAST(:payload AS JSONB)"
+                        if db.engine.dialect.name == "postgresql" else ":payload")
         db.session.execute(
             text(
                 "INSERT INTO signature_events (id, request_id, party_id, event_type, payload, created_at) "
-                "VALUES (:id, :request_id, :party_id, :event_type, CAST(:payload AS JSONB), :created_at)"
+                f"VALUES (:id, :request_id, :party_id, :event_type, {payload_expr}, :created_at)"
             ),
             {
                 "id": str(uuid.uuid4()),
@@ -670,6 +706,51 @@ def install_icp_signature(app, db, auth_required, fail, log):
                 "created_at": now(),
             },
         )
+
+    def update_service_intent(session, cert=None, validation=None):
+        """Espelha estado/certificado/evidência no intent da API de
+        serviço (se o pedido veio dela). Tabela ausente = ignora."""
+        try:
+            status = session.status
+            completed_at = session.completed_at if status == "completed" else None
+            # Só marca intent completed quando o pedido inteiro concluiu;
+            # sessão de uma parte concluída = awaiting demais partes.
+            if status == "completed":
+                req = get_signature_request(session.request_id)
+                remaining = row(
+                    "SELECT COUNT(*) AS count FROM signature_parties "
+                    "WHERE request_id = :request_id AND status <> 'signed'",
+                    {"request_id": session.request_id})
+                if not req or req["status"] != "completed" or (
+                        remaining and int(remaining["count"] or 0) > 0):
+                    status = "awaiting_external_signature"
+                    completed_at = None
+            savepoint = db.session.begin_nested()
+            try:
+                db.session.execute(text(
+                "UPDATE dw_service_signature_intents SET status = :status, "
+                "provider = :provider, external_session_id = :ext, "
+                "redirect_url = COALESCE(:redir, redirect_url), "
+                "certificate_json = COALESCE(:cert, certificate_json), "
+                "evidence_json = COALESCE(:ev, evidence_json), "
+                "completed_at = COALESCE(:completed_at, completed_at), "
+                "updated_at = :now WHERE request_id = :request_id"),
+                {"status": status, "provider": session.provider,
+                 "ext": session.external_session_id,
+                 "redir": session.redirect_url,
+                 "cert": json.dumps(cert, ensure_ascii=False, default=str)
+                         if cert and any(cert.values()) else None,
+                 "ev": json.dumps({"validation": validation or {},
+                                   "signedFileUrl": session.signed_file_url,
+                                   "documentHash": session.document_hash},
+                                  ensure_ascii=False, default=str),
+                 "completed_at": completed_at, "now": now(),
+                 "request_id": session.request_id})
+                savepoint.commit()
+            except Exception:
+                savepoint.rollback()
+        except Exception:
+            pass  # intent é espelho; nunca desfaz a sincronização ICP
 
     def sync_session(session: IcpSignatureSession, party):
         if not session.external_session_id:
@@ -782,8 +863,39 @@ def install_icp_signature(app, db, auth_required, fail, log):
                 },
             )
 
+        update_service_intent(session, cert=cert, validation=validation)
         db.session.commit()
         return session
+
+    def sync_pending(request_ids, limit=50):
+        """Sincroniza sessões pendentes dos pedidos dados (job webhook)."""
+        checked = completed = errors = 0
+        error_details = []
+        sessions = (
+            IcpSignatureSession.query
+            .filter(IcpSignatureSession.request_id.in_(list(request_ids or [])))
+            .filter(IcpSignatureSession.status.in_(
+                ("awaiting_external_signature", "processing")))
+            .filter(IcpSignatureSession.external_session_id.isnot(None))
+            .order_by(IcpSignatureSession.created_at)
+            .limit(limit)
+            .all()
+        )
+        for session in sessions:
+            party = get_party_by_code(session.party_code)
+            if not party:
+                continue
+            checked += 1
+            try:
+                synced = sync_session(session, party)
+                if synced.status == "completed":
+                    completed += 1
+            except Exception as exc:
+                db.session.rollback()
+                errors += 1
+                error_details.append(str(exc)[:300])
+        return {"checked": checked, "completed": completed, "errors": errors,
+                "errorDetails": error_details}
 
     @app.get("/api/icp-signature/config")
     def icp_signature_config():
@@ -955,4 +1067,12 @@ def install_icp_signature(app, db, auth_required, fail, log):
         db.session.commit()
         return jsonify({"success": True, "session": pack_session(session)})
 
+    app.extensions["docwallet_icp"] = {
+        "create_or_reuse_session": create_or_reuse_session,
+        "sync_session": sync_session,
+        "sync_pending": sync_pending,
+        "pack_session": pack_session,
+        "provider_is_configured": provider_is_configured,
+        "provider_capabilities": provider_capabilities,
+    }
     print("DocWallet ICP signature layer installed.")

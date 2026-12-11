@@ -49,6 +49,14 @@ Sem disco, uploads somem a cada deploy.
   `DOCWALLET_SERVICE_WEBHOOK_MASTER_KEY`, nunca no banco), retry/backoff,
   job `flask service-webhooks` em cron.
 - Endpoints e escopos no docstring do módulo.
+- Rodada 3 (11/12): quota por workspace (`workspace_ref`/
+  `workspace_limits`, 402 com scope/metric/limit/used/period), ICP real
+  forçado no service (pdf obrigatório, Lacuna sobre bytes originais,
+  sem fallback, SNCR fora) e webhook só de conclusão real com
+  dedupe/reenvio manual. Detalhes e cron documentado (não ligado) em
+  `docs/service-api-workspace-icp-webhook.md`; migration
+  `sql/20261211_service_workspace_icp.sql`; testes
+  `tests/test_service_workspace_icp.py`.
 
 ## 5. Reprecificação aprovada
 | Plano (id) | Mês | Docs ativos | Usuários | ICP | WhatsApp |
