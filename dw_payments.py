@@ -198,12 +198,33 @@ def install_payments(app, db, auth_required, fail, log):
         })
         return True
 
+    def normalize_woovi_url(url):
+        # OpenPix virou Woovi: env antiga é normalizada na leitura, sem
+        # precisar mexer no Render. Só os hosts de produção antigos são
+        # reescritos; qualquer outro host (sandbox, por exemplo) fica como
+        # está. O path legado /api/openpix/v1 vira /api/v1.
+        parsed = urllib.parse.urlsplit(url.strip())
+        host = (parsed.hostname or '').lower()
+        if host in ('api.openpix.com', 'api.openpix.com.br'):
+            netloc = 'api.woovi.com'
+            if parsed.port:
+                netloc += ':' + str(parsed.port)
+            parsed = parsed._replace(scheme='https', netloc=netloc)
+        path = parsed.path
+        if path.rstrip('/').endswith('/api/openpix/v1'):
+            # Base antiga com o sufixo legado: remove, pois quem chama
+            # acrescenta /api/v1/charge em seguida.
+            path = path.rstrip('/')[:-len('/api/openpix/v1')]
+        elif '/api/openpix/v1/' in path:
+            path = path.replace('/api/openpix/v1/', '/api/v1/', 1)
+        return urllib.parse.urlunsplit(parsed._replace(path=path))
+
     def woovi_charge_url():
         direct_url = os.environ.get('WOOVI_CHARGE_URL', '').strip()
         if direct_url:
-            return direct_url
-        base_url = os.environ.get('WOOVI_BASE_URL', 'https://api.openpix.com.br').strip().rstrip('/')
-        return base_url + '/api/v1/charge'
+            return normalize_woovi_url(direct_url)
+        base_url = os.environ.get('WOOVI_BASE_URL', '').strip() or 'https://api.woovi.com'
+        return normalize_woovi_url(base_url).rstrip('/') + '/api/v1/charge'
 
     def woovi_auth_headers():
         token = os.environ.get('WOOVI_APP_ID', '').strip()
